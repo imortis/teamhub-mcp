@@ -11,7 +11,7 @@ If everyone on your team is running their own AI agent session, nobody's agent k
 
 The normal fix is `git pull`, then tell your agent "look at this and build X" — which just moves the burden back onto a human, every single handoff. And it gets worse when teammates use different models: Claude, Gemini, and GPT will happily draw different conclusions from the same paragraph of context.
 
-teamhub-mcp is git-native. No hosted backend, nothing to deploy, no account to make. It's a small MCP server that each person runs locally against their own clone (the CLI is called `hub-server`). State is just JSON files on a dedicated `hub` branch of your repo, and it moves around the same way your code does — over `git push` and `git fetch`. If you have access to the repo, you have access to the shared context. There's no separate workspace ID or token to hand out.
+teamhub-mcp is git-native. No hosted backend, nothing to deploy, no account to make. It's a small MCP server that each person runs locally against their own clone (the CLI is called `teamhub`). State is just JSON files on a dedicated `hub` branch of your repo, and it moves around the same way your code does — over `git push` and `git fetch`. If you have access to the repo, you have access to the shared context. There's no separate workspace ID or token to hand out.
 
 teamhub never commits to, stages on, merges into or pushes your code branch. It works in its own private checkout of the `hub` branch (inside `.git/`), so your working tree, index and `HEAD` are never touched, and teammates on different code branches all see the same plan.
 
@@ -19,34 +19,51 @@ teamhub never commits to, stages on, merges into or pushes your code branch. It 
 
 ```bash
 cd your-repo
-npx -y teamhub-mcp init
+npx -y teamhub-mcp@2 init
+npx -y teamhub-mcp@2 doctor
 ```
 
 Then **restart your coding agent** — config changes don't get picked up mid-session, and this trips people up.
 
-To confirm it worked, ask your agent what MCP tools it has (you should see `get_handoff_brief`, `declare_task` and friends), or run `npx -y teamhub-mcp dashboard` in that folder for a plain-text summary with no agent involved.
+`init` looks at which coding agents are installed on your machine and writes each one's config: `.mcp.json` and `.claude/settings.json` hooks for Claude Code, `.agents/` for Antigravity, `.cursor/mcp.json` for Cursor, and `opencode.json` plus a context plugin for OpenCode. Pass `--agents claude,cursor` (or `--agents all`) to choose. It also copies the hook scripts. It skips anything that already exists unless you pass `--force`, and merges into existing config files rather than overwriting your other settings. Commit what it creates so teammates get the same setup when they clone.
 
-`init` writes `.mcp.json` (Claude Code), `.agents/mcp_config.json` (Antigravity), `.claude/settings.json` for the hooks, and the hook scripts themselves. It skips anything that already exists unless you pass `--force`, and merges into an existing `.claude/settings.json` rather than overwriting your other settings. Commit what it creates so teammates get the same setup when they clone.
+`doctor` checks the whole chain and prints a fix for anything broken:
+- git version and remote access;
+- the hub branch;
+- each agent's MCP config;
+- hook registration;
+- that the edit gate really denies an edit before `get_handoff_brief` (it runs the hook to check).
+
+### No agent? Use the CLI
+
+Teammates who aren't using an agent right now can still see and move tasks:
+
+```bash
+npx -y teamhub-mcp@2 status                      # in progress, up for grabs, recently done
+npx -y teamhub-mcp@2 claim <taskId>
+npx -y teamhub-mcp@2 done <taskId> --built "what you built" --file src/x.ts --decision "chose X :: because Y"
+npx -y teamhub-mcp@2 changelog --since 3d
+```
+
+And anyone can open the `hub` branch on GitHub: its `README.md` is a status board, regenerated on every task change, listing who's doing what, what's blocked and what just finished.
 
 ### If you use Antigravity
 
 Antigravity doesn't read `.mcp.json` — that's a Claude Code convention. `init` writes `.agents/mcp_config.json` for it, but if your version doesn't pick that up, add this to `~/.gemini/config/mcp_config.json` yourself:
 
 ```json
-{ "mcpServers": { "hub": { "command": "npx", "args": ["-y", "teamhub-mcp"] } } }
+{ "mcpServers": { "hub": { "command": "npx", "args": ["-y", "teamhub-mcp@2"] } } }
 ```
-
-Cursor and OpenCode both use their own config locations too — check their docs and point them at the same command (`npx -y teamhub-mcp`).
 
 ### A naming gotcha
 
-The npm package is `teamhub-mcp`, but the command it installs is `hub-server`. There's an unrelated package literally called `hub-server` on npm, so `npx -y hub-server` silently fetches the wrong thing. Always `npx -y teamhub-mcp <command>`.
+The npm package is `teamhub-mcp`, and the command it installs is `teamhub` (`hub-server` still works as an alias). There's an unrelated package literally called `hub-server` on npm, so `npx -y hub-server` silently fetches the wrong thing. Always `npx -y teamhub-mcp@2 <command>`, or install it once with `npm i -g teamhub-mcp@2` and run `teamhub <command>`. Hooks look for `teamhub` first and never the old `hub-server` name, so a stale 1.x global install can't answer them.
 
 If you're working on teamhub-mcp itself rather than using the published package:
 
 ```bash
 npm install && npm run build && npm link
-cd your-repo && hub-server init
+cd your-repo && teamhub init
 ```
 
 ## What you actually get
@@ -89,6 +106,7 @@ One file per record is the important decision here. Two people writing "at the s
 |---|---|---|
 | `HUB_BRANCH` | `hub` | The branch that holds shared state. |
 | `HUB_LEASE_HOURS` | `24` | A claim nobody has updated for this long (plus 15 minutes for clock skew) can be taken over with `claim_task`. Any status update, including `in_progress` → `in_progress`, renews it. |
+| `HUB_SQUASH_WINDOW_SECS` | `600` | Activity pings from one session within this window share one hub commit. `0` disables. |
 | `HUB_FETCH_THROTTLE_SECS` | `120` | Edit-time hooks fetch at most this often, in the background, waiting at most 3 seconds. So an edit-time warning can be up to this old. |
 
 If your host builds a preview for every pushed branch (Vercel, Netlify), exclude the hub branch, or every teamhub write triggers a build.
@@ -162,7 +180,7 @@ I looked into this seriously before deciding against it. There's a study measuri
 
 - Conflict detection on `declare_task` is a plain string match on scope — good for "same file," won't catch two people building the same feature under different names. (Dependencies between tasks are handled separately, via `dependsOn`.)
 - Dependencies are a warning at claim time, not a hard block. If you want to start something that isn't ready yet, nothing stops you — you're just told.
-- Small `hub:` commits pile up fast. Might batch these later if it turns out to bother people in practice.
+- Activity pings from one session within 10 minutes are folded into one `hub:` commit (`HUB_SQUASH_WINDOW_SECS`, `0` turns it off). Task and plan changes always keep their own commits, because task history is read from them.
 - If there's no git remote (a solo project, or just testing), everything still works — it just skips the sync step.
 - Cursor and OpenCode hooks exist but haven't been tested against real installs. Antigravity's hooks are built and covered by automated tests, but not yet confirmed against a live Antigravity install.
 - I'm maintaining this alone, and it depends on hook/MCP APIs from several companies that are all still changing quickly. Expect some breakage as those move.

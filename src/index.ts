@@ -1,23 +1,151 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildMcpServer } from "./mcp/server.js";
-import { getContext, getHandoffBrief, checkFileForHook, getChangelog, migrateAllBranches } from "./mcp/tools.js";
+import {
+  getContext,
+  getHandoffBrief,
+  checkFileForHook,
+  getChangelog,
+  migrateAllBranches,
+  claimTask,
+  updateTaskStatus,
+  leaseExpired,
+} from "./mcp/tools.js";
 import { runInit } from "./init.js";
+import { runDoctor, formatDoctor } from "./doctor.js";
+import { packageVersion } from "./mcp/server.js";
 import { findRepoRoot, getRemoteUrl, throttledFetch, hubBranch } from "./git/repo.js";
 import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 const startDir = () => process.env.HUB_REPO_PATH || process.cwd();
 
 function fail(err: unknown): never {
-  console.error(`hub-server: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(`teamhub: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
 
+/** Value after a flag (`--flag value` or `--flag=value`). */
+function flag(name: string): string | undefined {
+  const eq = args.find((a) => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : undefined;
+}
+function flags(name: string): string[] {
+  const out: string[] = [];
+  args.forEach((a, i) => {
+    if (a === name && args[i + 1]) out.push(args[i + 1]);
+    else if (a.startsWith(`${name}=`)) out.push(a.slice(name.length + 1));
+  });
+  return out;
+}
+
+const HELP = `teamhub ${packageVersion()} - shared context for teams where everyone uses their own AI coding agent
+
+Setup
+  teamhub init [--force] [--agents claude,antigravity,cursor,opencode|all]
+  teamhub doctor [--json]                  check the setup end to end, with fixes
+
+For people (no agent needed)
+  teamhub status [--json]                  what's in progress, up for grabs, done
+  teamhub claim <taskId>                   take a task
+  teamhub done <taskId> --built "<what>" (--file <path> ... | --no-files)
+               [--decision "<choice> :: <why>"] ...
+  teamhub changelog [--since 7d|12h|2w|YYYY-MM-DD] [--json]
+
+Maintenance
+  teamhub migrate --all-branches           import 1.x .hub/ data from every branch
+  teamhub handoff                          the brief hooks inject (JSON)
+  teamhub check-file <path>                pre-edit check used by hooks
+
+With no command, runs the MCP server on stdio. Also installed as hub-server.`;
+
 try {
+  if (args[0] === "--version" || args[0] === "-v") {
+    console.log(packageVersion());
+    process.exit(0);
+  }
+  if (args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
+    console.log(HELP);
+    process.exit(0);
+  }
+
   if (args[0] === "init") {
     runInit(args.slice(1));
+    process.exit(0);
+  }
+
+  if (args[0] === "doctor") {
+    const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const checks = runDoctor(startDir(), { pkgRoot });
+    if (args.includes("--json")) console.log(JSON.stringify(checks, null, 2));
+    else console.log(`teamhub doctor\n\n${formatDoctor(checks)}`);
+    process.exit(checks.some((c) => !c.ok && c.level === "error") ? 1 : 0);
+  }
+
+  // Human CLI: teammates without an agent can still see and move tasks.
+  if (args[0] === "status") {
+    const brief = getHandoffBrief(startDir());
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(brief, null, 2));
+      process.exit(0);
+    }
+    const active = brief.activeTasks.filter((t) => t.status !== "todo");
+    const todo = brief.activeTasks.filter((t) => t.status === "todo");
+    console.log(`In progress (${active.length})`);
+    for (const t of active) {
+      const flags2 = [leaseExpired(t) ? "lease expired" : null, t.blockedBy.length ? `blocked by ${t.blockedBy.map((b) => b.taskId).join(", ")}` : null].filter(Boolean);
+      console.log(`  ${t.id}  ${t.title}  - ${t.owner} (${t.status})${flags2.length ? `  [${flags2.join("; ")}]` : ""}`);
+    }
+    console.log(`\nUp for grabs (${todo.length})`);
+    for (const t of todo) console.log(`  ${t.id}  ${t.title}${t.blockedBy.length ? `  [blocked by ${t.blockedBy.map((b) => b.taskId).join(", ")}]` : ""}`);
+    console.log(`\nRecently done (${brief.recentlyDone.length})`);
+    for (const t of brief.recentlyDone) console.log(`  ${t.id}  ${t.title}  - ${t.owner}: ${t.completion?.whatWasBuilt ?? ""}`);
+    if (brief.syncMessage) console.log(`\n(${brief.syncMessage})`);
+    if (brief.legacyNotice) console.log(`\n${brief.legacyNotice}`);
+    process.exit(0);
+  }
+
+  if (args[0] === "claim") {
+    const taskId = args[1];
+    if (!taskId) throw new Error("Usage: teamhub claim <taskId>   (see ids with: teamhub status)");
+    const t = claimTask(startDir(), { taskId, agent: "teamhub-cli", memberName: flag("--as") });
+    console.log(`Claimed ${t.id} "${t.title}"${t.takenOverFrom ? ` (took over from ${t.takenOverFrom}, whose lease expired)` : ""}.`);
+    if (t.blockedBy?.length) console.log(`Heads up: blocked by ${t.blockedBy.map((b) => `${b.taskId} "${b.title}" (${b.status})`).join(", ")}.`);
+    if (t.recentActivityNearby.length) console.log(`Recent commits to this scope by others: ${t.recentActivityNearby.map((c) => `${c.author}: ${c.subject}`).join("; ")}`);
+    if (t.pushNotice) console.log(t.pushNotice);
+    process.exit(0);
+  }
+
+  if (args[0] === "done") {
+    const taskId = args[1];
+    const built = flag("--built");
+    const files = flags("--file");
+    if (!taskId || !built || (!files.length && !args.includes("--no-files"))) {
+      throw new Error('Usage: teamhub done <taskId> --built "<what you built>" (--file <path> ... | --no-files) [--decision "<choice> :: <why>"]');
+    }
+    const decisions = flags("--decision").map((d) => {
+      const [decision, ...why] = d.split("::");
+      return { decision: decision.trim(), why: why.join("::").trim() || "(not given)" };
+    });
+    const t = updateTaskStatus(startDir(), {
+      taskId,
+      status: "done",
+      agent: "teamhub-cli",
+      memberName: flag("--as"),
+      completion: {
+        whatWasBuilt: built,
+        decisions,
+        filesChanged: files.map((p) => ({ path: p, purpose: "" })),
+        ...(args.includes("--no-files") ? { noFileChanges: true } : {}),
+      },
+    });
+    console.log(`Done: ${t.id} "${t.title}".`);
+    for (const w of t.uncommittedFileWarnings ?? []) console.log(`  warning: ${w}`);
+    if (t.pushNotice) console.log(t.pushNotice);
     process.exit(0);
   }
 
@@ -46,7 +174,7 @@ try {
   if (args[0] === "changelog") {
     const i = args.indexOf("--since");
     const since = i >= 0 ? args[i + 1] : "7d";
-    if (!since) throw new Error("Usage: hub-server changelog --since <12h|3d|2w|YYYY-MM-DD> [--json]");
+    if (!since) throw new Error("Usage: teamhub changelog --since <12h|3d|2w|YYYY-MM-DD> [--json]");
     const r = getChangelog(startDir(), since);
     if (args.includes("--json")) console.log(JSON.stringify({ since: r.since, tasks: r.tasks }, null, 2));
     else process.stdout.write(r.markdown);
@@ -87,7 +215,7 @@ try {
     // someone running this by hand in a real shell they already control.
     const filePath = process.env.HUB_CHECK_FILE_PATH || args[1];
     if (!filePath) {
-      console.error("Usage: hub-server check-file <path>  (or set HUB_CHECK_FILE_PATH)");
+      console.error("Usage: teamhub check-file <path>  (or set HUB_CHECK_FILE_PATH)");
       process.exit(1);
     }
     // Runs before every edit: fetch at most once per HUB_FETCH_THROTTLE_SECS
@@ -105,7 +233,7 @@ try {
   // automatically; this covers every other local and remote branch.
   if (args[0] === "migrate") {
     if (!args.includes("--all-branches")) {
-      console.error("Usage: hub-server migrate --all-branches   (the current branch migrates automatically)");
+      console.error("Usage: teamhub migrate --all-branches   (the current branch migrates automatically)");
       process.exit(1);
     }
     const dir = startDir();
@@ -152,10 +280,10 @@ try {
 // stdout is the JSON-RPC channel for a stdio MCP server, and writing
 // anything else there would corrupt the protocol stream.
 process.on("uncaughtException", (err) => {
-  console.error("hub-server: uncaught exception (session continues):", err);
+  console.error("teamhub: uncaught exception (session continues):", err);
 });
 process.on("unhandledRejection", (reason) => {
-  console.error("hub-server: unhandled rejection (session continues):", reason);
+  console.error("teamhub: unhandled rejection (session continues):", reason);
 });
 
 const server = buildMcpServer();

@@ -28,6 +28,7 @@ import { listActivity, writeActivity } from "../store/activity.js";
 import { listAllFileNotes, listFileNotes, normalizeNote, writeFileNote } from "../store/notes.js";
 import { readPlanDoc, writePlanDoc, planFilePath, type PlanDoc } from "../store/plan.js";
 import { takeCorruptReport } from "../store/read.js";
+import { writeBoard } from "../store/board.js";
 import { migrateRef, readMigrationRecords, type MigrationReport } from "../store/migrate.js";
 import { changelogMarkdown, changelogTasks, parseSince, searchDecisions as searchIntent, type SearchHit } from "../intent.js";
 import type {
@@ -175,6 +176,11 @@ export function leaseExpired(task: Task, at = now()): boolean {
   return at - task.updatedAt > leaseMs() + SKEW_MS;
 }
 
+/** Regenerates the hub branch's README board from current tasks; returns paths to commit with the change. */
+function board(h: Hub): string[] {
+  return writeBoard(h.hub, listTasks(h.hub), { leaseExpired: (t) => leaseExpired(t) });
+}
+
 /* ------------------------------------------------------------------ *
  * Tools                                                                *
  * ------------------------------------------------------------------ */
@@ -226,7 +232,7 @@ export function declareTask(
   };
   const w = hubWrite(h.code, h.hub, () => {
     const path = writeTask(h.hub, task);
-    return { paths: [relativeToRepo(h.hub, path)], message: `hub: declare task "${task.title}" (${byline(member, input.agent)})`, result: task };
+    return { paths: [relativeToRepo(h.hub, path), ...board(h)], message: `hub: declare task "${task.title}" (${byline(member, input.agent)})`, result: task };
   });
 
   return {
@@ -298,7 +304,7 @@ export function claimTask(
     const message = takenOverFrom
       ? `hub: ${byline(member, input.agent)} takes over "${updated.title}" from ${takenOverFrom}`
       : `hub: ${byline(member, input.agent)} claims "${updated.title}"`;
-    return { paths: [relativeToRepo(h.hub, path)], message, result: { updated, takenOverFrom } };
+    return { paths: [relativeToRepo(h.hub, path), ...board(h)], message, result: { updated, takenOverFrom } };
   });
 
   const { updated, takenOverFrom } = w.result;
@@ -431,7 +437,7 @@ export function updateTaskStatus(
       updatedAt: now(),
     };
     const path = writeTask(h.hub, updated);
-    return { paths: [relativeToRepo(h.hub, path)], message: `hub: ${byline(member, input.agent)} sets "${updated.title}" -> ${input.status}`, result: updated };
+    return { paths: [relativeToRepo(h.hub, path), ...board(h)], message: `hub: ${byline(member, input.agent)} sets "${updated.title}" -> ${input.status}`, result: updated };
   });
   const updated = w.result;
 

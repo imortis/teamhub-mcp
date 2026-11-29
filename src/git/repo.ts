@@ -523,7 +523,7 @@ export function ensureHubWorktree(codeRoot: string, opts: { allowCreate: boolean
       const top = git(path, ["rev-parse", "--show-toplevel"]);
       if (head.ok && head.stdout === b && top.ok && canonical(top.stdout) === canonical(path)) {
         cleanWorktree(path);
-        return { hubRoot: path, ready: true };
+        return ready(codeRoot, path);
       }
       // Leftover folder that isn't our worktree any more: it lives inside
       // .git and only ever holds hub records, which are also on the branch.
@@ -535,7 +535,7 @@ export function ensureHubWorktree(codeRoot: string, opts: { allowCreate: boolean
     if (refExists(codeRoot, `refs/heads/${b}`)) {
       const add = git(codeRoot, ["worktree", "add", "--quiet", path, b]);
       if (!add.ok) return { hubRoot: path, ready: false, message: `couldn't attach the ${b} branch worktree: ${add.stderr.split("\n")[0]}` };
-      return { hubRoot: path, ready: true };
+      return ready(codeRoot, path);
     }
 
     let state: "present" | "absent" | "unknown" = "absent";
@@ -549,7 +549,7 @@ export function ensureHubWorktree(codeRoot: string, opts: { allowCreate: boolean
       const add = git(codeRoot, ["worktree", "add", "--quiet", "-b", b, path, `refs/remotes/origin/${b}`]);
       if (!add.ok) return { hubRoot: path, ready: false, message: `couldn't create the ${b} worktree: ${add.stderr.split("\n")[0]}` };
       git(path, ["branch", "--quiet", "--set-upstream-to", `origin/${b}`]);
-      return { hubRoot: path, ready: true };
+      return ready(codeRoot, path);
     }
 
     if (!opts.allowCreate) return { hubRoot: path, ready: false, message: `no "${b}" branch yet - nothing shared so far.` };
@@ -563,8 +563,23 @@ export function ensureHubWorktree(codeRoot: string, opts: { allowCreate: boolean
     git(codeRoot, ["update-ref", `refs/heads/${b}`, commit.stdout, ""]);
     const add = git(codeRoot, ["worktree", "add", "--quiet", path, b]);
     if (!add.ok) return { hubRoot: path, ready: false, message: `couldn't create the ${b} worktree: ${add.stderr.split("\n")[0]}` };
-    return { hubRoot: path, ready: true };
+    return ready(codeRoot, path);
   });
+}
+
+/**
+ * The generated board (README.md on the hub branch) is marked
+ * `merge=teamhub-board` in the branch's .gitattributes. This driver keeps
+ * one side without conflicting; the board is regenerated on the next task
+ * write. Without it every concurrent task write would conflict on README.
+ */
+function ready(codeRoot: string, path: string): HubWorktree {
+  const cur = git(codeRoot, ["config", "--get", "merge.teamhub-board.driver"]);
+  if (!cur.ok || cur.stdout !== "true") {
+    git(codeRoot, ["config", "merge.teamhub-board.name", "teamhub generated board (regenerated on next write)"]);
+    git(codeRoot, ["config", "merge.teamhub-board.driver", "true"]);
+  }
+  return { hubRoot: path, ready: true };
 }
 
 /** Drop anything a crashed write left uncommitted in the private hub worktree. */
@@ -742,6 +757,62 @@ export interface HubWriteResult {
   message?: string;
 }
 
+/* Activity squashing: consecutive activity pings from this process within
+ * HUB_SQUASH_WINDOW_SECS (default 600) are folded into one hub commit, so
+ * "editing", "committed", "editing" doesn't become three commits. Only
+ * commits touching nothing but .hub/activity/ are squashed - task and plan
+ * commits keep their history (get_task_history reads it). The replacement is
+ * pushed with --force-with-lease pinned to our own previous commit, so it
+ * can never overwrite a teammate's push; any failure falls back to a
+ * normal commit. */
+const lastActivityCommit = new Map<string, { sha: string; at: number; count: number; firstMessage: string }>();
+
+function activityOnly(paths: string[]): boolean {
+  return paths.length > 0 && paths.every((p) => p.split("\\").join("/").startsWith(".hub/activity/"));
+}
+
+function rememberActivityCommit(hubRoot: string, sha: string, paths: string[], message: string): void {
+  if (!sha || !activityOnly(paths)) {
+    lastActivityCommit.delete(hubRoot);
+    return;
+  }
+  const prev = lastActivityCommit.get(hubRoot);
+  if (prev && prev.sha === sha) return;
+  lastActivityCommit.set(hubRoot, { sha, at: Date.now(), count: 1, firstMessage: message });
+}
+
+/** true = squashed and pushed; false = tried and rolled back (re-run the mutation); null = not applicable. */
+function trySquashActivity(codeRoot: string, hubRoot: string, paths: string[], message: string): boolean | null {
+  const windowSecs = Number(process.env.HUB_SQUASH_WINDOW_SECS ?? 600);
+  if (!(windowSecs > 0) || !activityOnly(paths)) return null;
+  const prev = lastActivityCommit.get(hubRoot);
+  if (!prev || Date.now() - prev.at > windowSecs * 1000) return null;
+  const b = hubBranch();
+  const head = git(hubRoot, ["rev-parse", "HEAD"]).stdout;
+  const remote = git(hubRoot, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`]).stdout;
+  if (head !== prev.sha || remote !== prev.sha) return null;
+  assertSingleLineField("commit message", message);
+  assertHubWorktree(hubRoot);
+  const add = git(hubRoot, ["add", "--", ...paths]);
+  if (!add.ok) return null;
+  const count = prev.count + 1;
+  const combined = `${prev.firstMessage} (+${count - 1} more activity)`;
+  git(hubRoot, ["reset", "--quiet", "--soft", "HEAD~1"]);
+  const commit = git(hubRoot, ["commit", "--quiet", "--no-verify", "-m", combined]);
+  if (commit.ok) {
+    const push = git(hubRoot, ["push", "--no-verify", "--quiet", `--force-with-lease=refs/heads/${b}:${prev.sha}`, "origin", `HEAD:refs/heads/${b}`], { timeout: 30_000 });
+    if (push.ok) {
+      const sha = git(hubRoot, ["rev-parse", "HEAD"]).stdout;
+      git(hubRoot, ["update-ref", `refs/remotes/origin/${b}`, sha]);
+      lastActivityCommit.set(hubRoot, { sha, at: Date.now(), count, firstMessage: prev.firstMessage });
+      return true;
+    }
+  }
+  git(hubRoot, ["reset", "--quiet", "--hard", prev.sha]);
+  lastActivityCommit.delete(hubRoot);
+  return false;
+}
+
 export interface HubMutation<T> {
   /** Writes files into the hub worktree and returns what to commit. Re-run on a conflict against fresh state; may throw. */
   (): { paths: string[]; message: string; body?: string; result: T };
@@ -781,15 +852,26 @@ export function hubWrite<T>(codeRoot: string, hubRoot: string, mutate: HubMutati
     const pre = hubSync(codeRoot, hubRoot);
     if (pre.message && /were not applied/.test(pre.message)) notes.push(pre.message);
     let { paths, message, body, result } = mutate();
+    if (paths.length && hasRemote(codeRoot)) {
+      const squashed = trySquashActivity(codeRoot, hubRoot, paths, message);
+      if (squashed) return { result, pushed: true, pending: 0, ...(notes.length ? { message: notes.join(" ") } : {}) };
+      // A failed squash reset the worktree: write the records again.
+      if (squashed === false) ({ paths, message, body, result } = mutate());
+    }
     let sha = paths.length ? commitHub(hubRoot, paths, message, body) : null;
     if (!sha) return { result, pushed: false, pending: pendingHubCommits(hubRoot) };
     if (!hasRemote(codeRoot)) return { result, pushed: false, pending: 0 };
+    rememberActivityCommit(hubRoot, sha, paths, message);
 
     const b = hubBranch();
     const remoteRef = `refs/remotes/origin/${b}`;
     for (let attempt = 1; attempt <= 3; attempt++) {
       const push = pushHub(hubRoot);
-      if (push.ok) return { result, pushed: true, pending: 0, ...(notes.length ? { message: notes.join(" ") } : {}) };
+      if (push.ok) {
+        rememberActivityCommit(hubRoot, git(hubRoot, ["rev-parse", "HEAD"]).stdout, paths, message);
+        return { result, pushed: true, pending: 0, ...(notes.length ? { message: notes.join(" ") } : {}) };
+      }
+      lastActivityCommit.delete(hubRoot);
       const kind = classifyPushFailure(push.stderr);
       if (kind !== "non_fast_forward") {
         const pending = pendingHubCommits(hubRoot);

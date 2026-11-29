@@ -70,7 +70,10 @@ export function runHubServer(args, opts = {}) {
   // anyone without a persistent install (the fallback below always
   // succeeds regardless).
   try {
-    return run("hub-server", args, { ...baseOpts, stdio: ["ignore", "pipe", "pipe"] });
+    // `teamhub` only exists in 2.1+ installs. The old `hub-server` name is
+    // deliberately not tried: a stale global 1.x install would answer it and
+    // run the old code path, which merged into the user's code branch.
+    return run("teamhub", args, { ...baseOpts, stdio: ["ignore", "pipe", "pipe"] });
   } catch {
     // ENOENT (POSIX) / "not recognized" (Windows) - not installed
     // globally. Fall back to npx.

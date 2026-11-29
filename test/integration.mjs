@@ -1308,10 +1308,180 @@ for (let i = 0; i < 4; i++) hub.logActivity(process.argv[1], { kind: "p" + proce
   }
 }
 
+// ----------------------------------------------- 2.1 setup and visibility
+
+function cli(work, cliArgs, env = {}) {
+  return spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), ...cliArgs], {
+    cwd: work,
+    encoding: "utf8",
+    env: { ...process.env, HUB_REPO_PATH: work, ...env },
+    timeout: 60000,
+  });
+}
+
+async function testSetupAndVisibility() {
+  console.log("\n2.1 setup and visibility");
+  const hub = await import("../dist/mcp/tools.js");
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
+  check("bin: teamhub and the hub-server alias both point at the server", pkg.bin.teamhub === "dist/index.js" && pkg.bin["hub-server"] === "dist/index.js");
+
+  // Status board on the hub branch.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const a = hub.declareTask(work, { title: "Build the | pipe <b>safe</b> board", scope: ["a.js"] }).task;
+      hub.claimTask(work, { taskId: a.id });
+      git(work, ["fetch", "origin"]);
+      const board = git(work, ["show", "origin/hub:README.md"]);
+      check("board: README.md on the hub branch lists the task with its owner", board.includes(a.id) && board.includes("Test Person"), board.slice(0, 300));
+      check("board: table-breaking characters are escaped", board.includes("\\|") && board.includes("&lt;b&gt;"));
+      check("board: .gitattributes marks it conflict-free", git(work, ["show", "origin/hub:.gitattributes"]).includes("merge=teamhub-board"));
+      const before = git(work, ["rev-parse", "origin/hub:README.md"]);
+      hub.logActivity(work, { kind: "ping", detail: "x" });
+      git(work, ["fetch", "origin"]);
+      check("board: activity writes don't change it (deterministic)", git(work, ["rev-parse", "origin/hub:README.md"]) === before);
+
+      // Concurrent task writes both touch README: no record may be parked over it.
+      const other = cloneAs(base, "other", "Other Person");
+      hub.getContext(other);
+      goOffline(work, base);
+      const mine = hub.declareTask(work, { title: "declared offline", scope: ["m.js"] }).task;
+      const theirs = hub.declareTask(other, { title: "declared by teammate", scope: ["t.js"] }).task;
+      goOnline(work, base);
+      const ctx = hub.getContext(work);
+      check("board: concurrent task writes both survive (README never conflicts)", ctx.tasks.some((t) => t.id === mine.id) && ctx.tasks.some((t) => t.id === theirs.id), ctx.syncMessage);
+      check("board: nothing was parked", git(work, ["for-each-ref", "refs/hub-pending/"]) === "");
+      hub.declareTask(work, { title: "next write regenerates", scope: [] });
+      git(work, ["fetch", "origin"]);
+      const board2 = git(work, ["show", "origin/hub:README.md"]);
+      check("board: regenerated with everyone's tasks on the next task write", board2.includes(mine.id) && board2.includes(theirs.id));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Activity squashing.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      hub.declareTask(work, { title: "keeps its own commit", scope: [] });
+      hub.logActivity(work, { kind: "editing", detail: "1" });
+      hub.getContext(other); // teammate fetches the first activity commit
+      hub.logActivity(work, { kind: "editing", detail: "2" });
+      hub.logActivity(work, { kind: "committed", detail: "3" });
+      git(work, ["fetch", "origin"]);
+      const subjects = git(work, ["log", "origin/hub", "--format=%s"]).split("\n");
+      const activityCommits = subjects.filter((s) => s.includes("activity"));
+      check("squash: three pings in a row become one hub commit", activityCommits.length === 1 && /\+2 more activity/.test(activityCommits[0]), subjects.join(" / "));
+      check("squash: all three records are kept", hub.getContext(work).recentActivity.filter((a) => a.kind === "editing" || a.kind === "committed").length === 3);
+      check("squash: the task commit is not squashed", subjects.some((s) => s.includes("declare task")));
+      const theirView = hub.getContext(other);
+      check("squash: a teammate who fetched the old commit syncs cleanly", theirView.recentActivity.filter((a) => a.member === "Test Person").length === 3 && !/not shared|conflict/.test(theirView.syncMessage ?? ""), theirView.syncMessage);
+      hub.declareTask(work, { title: "breaks the run", scope: [] });
+      hub.logActivity(work, { kind: "after-task", detail: "x" });
+      git(work, ["fetch", "origin"]);
+      const subjects2 = git(work, ["log", "origin/hub", "--format=%s", "-3"]).split("\n");
+      check("squash: a task write in between starts a new activity commit", subjects2[0].includes("after-task") && !subjects2[0].includes("more activity"), subjects2.join(" / "));
+      process.env.HUB_SQUASH_WINDOW_SECS = "0";
+      try {
+        hub.logActivity(work, { kind: "unsquashed-1", detail: "x" });
+        hub.logActivity(work, { kind: "unsquashed-2", detail: "x" });
+      } finally {
+        delete process.env.HUB_SQUASH_WINDOW_SECS;
+      }
+      git(work, ["fetch", "origin"]);
+      const last2 = git(work, ["log", "origin/hub", "--format=%s", "-2"]).split("\n");
+      check("squash: HUB_SQUASH_WINDOW_SECS=0 disables it", last2[0].includes("unsquashed-2") && last2[1].includes("unsquashed-1"), last2.join(" / "));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Human CLI.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const t = hub.declareTask(work, { title: "human task", scope: ["h.js"] }).task;
+      const v = cli(work, ["--version"]);
+      check("cli: --version prints the package version", v.stdout.trim() === pkg.version, v.stdout);
+      const help = cli(work, ["help"]);
+      check("cli: help lists the human commands", /teamhub status/.test(help.stdout) && /teamhub done/.test(help.stdout));
+      const st = cli(work, ["status"]);
+      check("cli: status shows up-for-grabs tasks with ids", st.status === 0 && st.stdout.includes(t.id) && /Up for grabs \(1\)/.test(st.stdout), st.stdout.slice(0, 300) || st.stderr);
+      const cl = cli(work, ["claim", t.id]);
+      check("cli: claim takes the task", cl.status === 0 && /Claimed/.test(cl.stdout), cl.stderr || cl.stdout);
+      const bad = cli(work, ["done", t.id, "--built", "x"]);
+      check("cli: done without files or --no-files explains the usage", bad.status === 1 && /--no-files/.test(bad.stderr), bad.stderr);
+      const dn = cli(work, ["done", t.id, "--built", "wrote the human path", "--no-files", "--decision", "CLI flags :: no agent needed"]);
+      check("cli: done records a structured completion", dn.status === 0 && /Done/.test(dn.stdout), dn.stderr || dn.stdout);
+      const task = hub.getContext(work).tasks.find((x) => x.id === t.id);
+      check("cli: completion has the decision and the cli agent label", task?.status === "done" && task.completion?.decisions?.[0]?.why === "no agent needed" && task.agent === "teamhub-cli", JSON.stringify(task?.completion));
+      const st2 = cli(work, ["status", "--json"]);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(st2.stdout);
+      } catch {}
+      check("cli: status --json", parsed?.recentlyDone?.[0]?.id === t.id);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Smart init + doctor.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const before = cli(work, ["doctor", "--json"], { TEAMHUB_DETECT_AGENTS: "" });
+      let checks = [];
+      try {
+        checks = JSON.parse(before.stdout);
+      } catch {}
+      check("doctor: fails before init, exit code 1", before.status === 1 && checks.some((c) => !c.ok && /Claude Code: MCP server registered/.test(c.name)), before.stdout.slice(0, 300));
+      check("doctor: every failure carries a fix", checks.filter((c) => !c.ok).every((c) => typeof c.fix === "string" && c.fix.length > 5));
+
+      const init = cli(work, ["init"], { TEAMHUB_DETECT_AGENTS: "cursor,opencode" });
+      check("init: reports the agents it configured", init.status === 0 && /Agents configured: .*cursor/.test(init.stdout), init.stdout.slice(0, 200));
+      const cursorCfg = JSON.parse(readFileSync(join(work, ".cursor", "mcp.json"), "utf8"));
+      check("init: Cursor config written when Cursor is detected", cursorCfg.mcpServers.hub.args.includes("teamhub-mcp@2"));
+      const oc = JSON.parse(readFileSync(join(work, "opencode.json"), "utf8"));
+      check("init: OpenCode config written when detected", oc.mcp.hub.type === "local" && oc.mcp.hub.command.includes("teamhub-mcp@2"));
+      check("init: OpenCode plugin installed", existsSync(join(work, ".opencode", "plugin", "teamhub-context.ts")));
+
+      const after = cli(work, ["doctor", "--json"], { TEAMHUB_DETECT_AGENTS: "cursor,opencode" });
+      let checks2 = [];
+      try {
+        checks2 = JSON.parse(after.stdout);
+      } catch {}
+      const failed = checks2.filter((c) => !c.ok && c.level === "error");
+      check("doctor: passes after init", after.status === 0 && failed.length === 0, JSON.stringify(failed).slice(0, 400));
+      check("doctor: verifies the edit gate really denies", checks2.some((c) => /edit gate denies/.test(c.name) && c.ok));
+      const text = cli(work, ["doctor"], { TEAMHUB_DETECT_AGENTS: "" });
+      check("doctor: human output", /teamhub doctor/.test(text.stdout) && /ok  /.test(text.stdout), text.stdout.slice(0, 200));
+
+      // Merging into an existing Cursor config keeps the user's own servers.
+      const { base: b2, work: w2 } = makeRepo();
+      try {
+        mkdirSync(join(w2, ".cursor"), { recursive: true });
+        writeFileSync(join(w2, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { mine: { command: "x" } } }));
+        cli(w2, ["init", "--agents", "cursor"], { TEAMHUB_DETECT_AGENTS: "" });
+        const merged = JSON.parse(readFileSync(join(w2, ".cursor", "mcp.json"), "utf8"));
+        check("init: merges into an existing Cursor config", merged.mcpServers.mine && merged.mcpServers.hub);
+        check("init: --agents without detection skips undetected agents", !existsSync(join(w2, "opencode.json")));
+      } finally {
+        cleanup(b2);
+      }
+    } finally {
+      cleanup(base);
+    }
+  }
+}
+
 await testServer();
 await testTrustPatch();
 await testIntentMemory();
 await testHubBranch();
+await testSetupAndVisibility();
 await testAntigravityHooks();
 await testClaudeCodeHookInjection();
 await testInit();

@@ -8,12 +8,12 @@
 // installed version.
 //
 // hub-server is a LOCAL MCP server - no URL/workspace-ID config needed here.
-// This shells out to `hub-server handoff`, which does a git fetch +
-// fast-forward pull, then deterministically assembles requirements/design +
+// This shells out to `teamhub handoff` (falling back to npx teamhub-mcp@2), which fetches the hub branch,
+// then deterministically assembles requirements/design +
 // active tasks + structured completion reports + anchor-verified file
 // history into ONE payload - every agent gets the same assembled context,
 // not whatever it happened to think to look up on its own.
-// Requires `hub-server` on PATH (npm link, or npm install -g once published).
+// Works with or without a global install (npx fallback).
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -26,10 +26,8 @@ export default async function hubContextPlugin({ client }: { client: any }) {
       if (event.type !== "session.created") return;
 
       try {
-        const { stdout } = await execFileAsync("hub-server", ["handoff"], {
-          cwd: process.cwd(),
-          timeout: 5000,
-        });
+        const run = (cmd: string, a: string[]) => execFileAsync(cmd, a, { cwd: process.cwd(), timeout: 15000, shell: process.platform === "win32" });
+        const { stdout } = await run("teamhub", ["handoff"]).catch(() => run("npx", ["-y", "teamhub-mcp@2", "handoff"]));
         const brief = JSON.parse(stdout);
 
         const text = [

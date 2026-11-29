@@ -1,6 +1,6 @@
 {
   "name": "teamhub-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "scripts": {
     "test": "node test/integration.mjs",
     "dev": "tsx watch src/index.ts",
@@ -21,6 +21,7 @@
     "typescript": "^5.9.3"
   },
   "bin": {
+    "teamhub": "dist/index.js",
     "hub-server": "dist/index.js"
   },
   "license": "MIT",

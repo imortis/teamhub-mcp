@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0
+
+Setup and visibility.
+
+- **`teamhub doctor`** checks git, the remote, the hub branch, each agent's MCP config, hook registration, and that the edit gate actually denies an edit before `get_handoff_brief`. Every failure comes with its fix. Exits 1 on a real problem, so it can run in CI.
+- **Smarter `init`** detects installed agents (Claude Code, Antigravity, Cursor, OpenCode) and writes each one's config, merging into existing files. `--agents` to choose, `--agents all` for everything.
+- **`teamhub` command**, with `hub-server` kept as an alias. Hooks call `teamhub` (then `npx teamhub-mcp@2`), never the old name, so a stale global 1.x install can't run the old code path.
+- **Status board**: `README.md` on the hub branch, regenerated on every task change. It never causes merge conflicts.
+- **Human CLI**: `teamhub status`, `teamhub claim <id>`, `teamhub done <id> --built ... (--file ... | --no-files) [--decision "x :: why"]`, plus `--version` and `help`.
+- **Less commit noise**: consecutive activity pings from one session within `HUB_SQUASH_WINDOW_SECS` (default 600) are folded into one commit, pushed with a lease on our own previous commit so a teammate's push is never overwritten. Task and plan commits are never squashed.
+
 ## 2.0.0
 
 Shared state moves to a dedicated `hub` branch. teamhub no longer commits to, stages on, merges into or pushes your code branch.
