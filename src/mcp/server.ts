@@ -397,6 +397,27 @@ export function buildMcpServer(): McpServer {
   );
 
   server.registerTool(
+    "search_decisions",
+    {
+      title: "Search past decisions and file notes",
+      description:
+        "Searches what teammates already decided and why: every completion decision (decision, why, alternativesConsidered) and every file note (summary, reasoning). Case-insensitive; every word in the query must appear. No prerequisites. The right call before settling a design question, picking a library, or changing odd-looking code, because the answer may already be recorded with its reasons. Results are ranked by match strength, then newest; notes carry anchorStatus so you can tell whether the file changed since.",
+      inputSchema: {
+        query: z.string().describe("Words to search for, e.g. 'retry backoff' or 'jwt cookie'."),
+        limit: z.number().optional().describe("Max results (default 20)."),
+      },
+    },
+    async ({ query, limit }) => {
+      try {
+        const r = hub.searchDecisions(await cwd(), { query, limit });
+        return json(r, guide.afterSearchDecisions(r.results.length, query));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "get_handoff_brief",
     {
       title: "Get a full handoff brief",

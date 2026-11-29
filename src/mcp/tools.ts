@@ -17,7 +17,8 @@ import {
 import { relativeToRepo } from "../store/paths.js";
 import { ACTIVE_STATUSES, getTask, listTasks, overlappingScope, taskFilePath, writeTask } from "../store/tasks.js";
 import { listActivity, writeActivity } from "../store/activity.js";
-import { listFileNotes, writeFileNote } from "../store/notes.js";
+import { listAllFileNotes, listFileNotes, writeFileNote } from "../store/notes.js";
+import { changelogMarkdown, changelogTasks, parseSince, searchDecisions as searchIntent, type SearchHit } from "../intent.js";
 import { readPlanDoc, writePlanDoc, planFilePath, type PlanDoc } from "../store/plan.js";
 import type {
   ActivityEvent,
@@ -588,6 +589,28 @@ export function getHandoffBrief(cwd: string, opts: { scope?: string[]; doneLimit
     syncMessage: sync.message,
     ...upgradeNotice(root),
   };
+}
+
+/**
+ * Searches what teammates already decided: completion decisions (decision,
+ * why, alternatives) and file notes (summary, reasoning). Every query word
+ * must appear. Meant to be called before re-deciding a question that may
+ * already be settled.
+ */
+export function searchDecisions(cwd: string, input: { query: string; limit?: number }): { results: SearchHit[]; syncMessage?: string } {
+  const root = repoRoot(cwd);
+  const sync = syncBeforeRead(root);
+  const notes = listAllFileNotes(root).map((n) => ({ ...n, anchorStatus: checkAnchor(root, n.anchor.path, n.anchor.commitHash) }));
+  return { results: searchIntent(listTasks(root), notes, input.query, input.limit ?? 20), syncMessage: sync.message };
+}
+
+/** Done tasks since a cutoff (`12h`, `3d`, `2w`, or `YYYY-MM-DD` at local midnight). */
+export function getChangelog(cwd: string, since: string): { since: string; tasks: Task[]; markdown: string; syncMessage?: string } {
+  const root = repoRoot(cwd);
+  const cutoff = parseSince(since);
+  const sync = syncBeforeRead(root);
+  const tasks = changelogTasks(listTasks(root), cutoff);
+  return { since: new Date(cutoff).toISOString(), tasks, markdown: changelogMarkdown(tasks, cutoff), syncMessage: sync.message };
 }
 
 export { taskFilePath };

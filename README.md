@@ -92,7 +92,10 @@ One file per record is the important decision here. Two people writing "at the s
 | `record_file_note` | Leave a note on a file you just finished touching. |
 | `get_file_history` | Read a file's notes, each one tagged with whether it's still trustworthy. |
 | `check_file_before_edit` | A fast check on one file before you touch it — cheaper than the full handoff brief, useful in a long session where your original context might be stale. This is what backs the Claude Code enforcement gate. |
+| `search_decisions` | Search what teammates already decided and why: every completion decision and file note. Every word in the query must match. Call it before re-deciding a question that may already be settled. |
 | `get_task_history` | The full status history of a task. `.hub/tasks/<id>.json` gets overwritten in place on every change, so without this the todo → claimed → done sequence isn't visible even though git already has it. |
+
+To see what got finished recently without an agent, run `npx -y teamhub-mcp changelog --since 3d` (also `12h`, `2w`, or a date like `2026-11-01`; add `--json` for machines). It groups completed tasks with what was built, the decisions and the files.
 
 No login, no auth tool. Every tool takes an optional `memberName`, and if you don't pass one it just uses `git config user.name`.
 

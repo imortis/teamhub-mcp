@@ -184,3 +184,10 @@ export function afterHandoffBrief(brief: {
   );
   return parts.join(" ");
 }
+
+export function afterSearchDecisions(count: number, query: string): string {
+  if (count === 0) {
+    return `Nothing recorded matches "${query}". This question has not been settled by a teammate yet: if you decide it, record the decision in your task completion so the next search finds it.`;
+  }
+  return `${count} recorded decision(s) or note(s) match. Follow a settled decision unless something has changed; if you overturn one, say why in your completion's decisions so the record stays honest. Notes with anchorStatus "changed" may be out of date: re-read the file.`;
+}

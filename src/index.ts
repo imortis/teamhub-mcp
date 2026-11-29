@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildMcpServer } from "./mcp/server.js";
-import { getContext, getHandoffBrief, checkFileBeforeEdit } from "./mcp/tools.js";
+import { getContext, getHandoffBrief, checkFileBeforeEdit, getChangelog } from "./mcp/tools.js";
 import { runInit } from "./init.js";
 import { findRepoRoot, getRemoteUrl } from "./git/repo.js";
 
@@ -36,6 +36,19 @@ try {
       }
       if (context.syncMessage) console.log(`\n(${context.syncMessage})`);
     }
+    process.exit(0);
+  }
+
+  // What finished since a point in time, grouped by task, from the
+  // structured completion reports teammates already wrote.
+  if (args[0] === "changelog") {
+    const i = args.indexOf("--since");
+    const since = i >= 0 ? args[i + 1] : "7d";
+    if (!since) throw new Error("Usage: hub-server changelog --since <12h|3d|2w|YYYY-MM-DD> [--json]");
+    const r = getChangelog(startDir(), since);
+    if (args.includes("--json")) console.log(JSON.stringify({ since: r.since, tasks: r.tasks }, null, 2));
+    else process.stdout.write(r.markdown);
+    if (r.syncMessage) console.error(`(${r.syncMessage})`);
     process.exit(0);
   }
 

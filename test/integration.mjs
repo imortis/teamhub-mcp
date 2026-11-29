@@ -150,7 +150,7 @@ async function testServer() {
     check("initialize succeeds", init.result?.serverInfo?.name === "hub-server", JSON.stringify(init.error ?? init.result?.serverInfo));
 
     const tools = (await client.send("tools/list")).result?.tools ?? [];
-    check("all 14 tools registered", tools.length === 14, `got ${tools.length}: ${tools.map((t) => t.name).join(",")}`);
+    check("all 15 tools registered", tools.length === 15, `got ${tools.length}: ${tools.map((t) => t.name).join(",")}`);
 
     // Every tool result must carry a nextStep - this is the whole mechanism
     // for keeping an agent in sequence, so a tool silently missing one is a
@@ -730,8 +730,81 @@ async function testTrustPatch() {
   }
 }
 
+// ------------------------------------------------- 1.6 intent memory: E2 + E3
+
+async function testIntentMemory() {
+  console.log("\n1.6 intent memory (search_decisions, changelog)");
+  const hub = await import("../dist/mcp/tools.js");
+  const intent = await import("../dist/intent.js");
+  const { base, work } = makeRepo();
+  try {
+    const finish = (title, scope, decisions, member = "Alice") => {
+      const t = hub.declareTask(work, { title, scope }).task;
+      hub.claimTask(work, { taskId: t.id, memberName: member });
+      return hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: member, completion: { whatWasBuilt: `built ${title}`, decisions, noFileChanges: true } });
+    };
+    finish("auth tokens", ["auth.js"], [{ decision: "Use JWT in an httpOnly cookie", why: "XSS cannot read it", alternativesConsidered: "localStorage" }]);
+    finish("retry", ["net.js"], [{ decision: "Exponential backoff for retries", why: "avoid hammering the API" }, { decision: "Cap retries at 5", why: "jwt refresh storms" }]);
+    hub.recordFileNote(work, { filePath: "app.js", summary: "Retry wrapper lives here", reasoning: "backoff keeps the API calm" });
+
+    const jwt = hub.searchDecisions(work, { query: "JWT" });
+    check("E2: finds a completion decision", jwt.results.some((r) => r.kind === "decision" && /httpOnly/.test(r.decision)), JSON.stringify(jwt.results).slice(0, 200));
+    check("E2: decision hits carry task, member and date", jwt.results.every((r) => r.kind !== "decision" || (r.taskId && r.member === "Alice" && r.date)));
+    const note = hub.searchDecisions(work, { query: "retry wrapper" });
+    check("E2: finds a file note with anchorStatus", note.results.length === 1 && note.results[0].kind === "note" && note.results[0].anchorStatus === "verified", JSON.stringify(note.results));
+    const and = hub.searchDecisions(work, { query: "jwt localstorage" });
+    check("E2: every term must match (AND)", and.results.length === 1 && /httpOnly/.test(and.results[0].decision), JSON.stringify(and.results.map((r) => r.decision)));
+    const none = hub.searchDecisions(work, { query: "jwt kubernetes" });
+    check("E2: a missing term means no match", none.results.length === 0);
+    const backoff = hub.searchDecisions(work, { query: "backoff" });
+    check("E2: decisions and notes are both returned", new Set(backoff.results.map((r) => r.kind)).size === 2, JSON.stringify(backoff.results.map((r) => r.kind)));
+    const limited = hub.searchDecisions(work, { query: "e", limit: 2 });
+    check("E2: limit caps results", limited.results.length === 2, `${limited.results.length}`);
+    let emptyErr = "";
+    try { hub.searchDecisions(work, { query: "   " }); } catch (e) { emptyErr = e.message; }
+    check("E2: empty query is rejected", /query required/.test(emptyErr), emptyErr);
+
+    // Ranking: more term occurrences first, then newest.
+    const now = Date.now();
+    const mk = (id, at, decisions) => ({ id, title: id, scope: [], status: "done", owner: "x", agent: null, declaredInterface: null, assumptions: null, completion: { whatWasBuilt: "", decisions, filesChanged: [] }, abandonReason: null, dependsOn: [], baseCommit: null, createdAt: at, updatedAt: at });
+    const ranked = intent.searchDecisions([
+      mk("old1", now - 1000, [{ decision: "cache cache cache", why: "" }]),
+      mk("new1", now, [{ decision: "cache", why: "" }]),
+      mk("new2", now - 10, [{ decision: "cache", why: "" }]),
+    ], [], "cache");
+    check("E2: ranked by match strength, then newest", ranked.map((r) => r.taskId).join(",") === "old1,new1,new2", ranked.map((r) => r.taskId).join(","));
+
+    // E3 grammar and cutoff.
+    const fixed = new Date(2026, 10, 30, 15, 0, 0).getTime();
+    check("E3: 12h", intent.parseSince("12h", fixed) === fixed - 12 * 3600_000);
+    check("E3: 3d", intent.parseSince("3d", fixed) === fixed - 3 * 86400_000);
+    check("E3: 2w", intent.parseSince("2w", fixed) === fixed - 14 * 86400_000);
+    check("E3: a date means local midnight", intent.parseSince("2026-11-01") === new Date(2026, 10, 1).getTime());
+    let bad = "";
+    try { intent.parseSince("yesterday"); } catch (e) { bad = e.message; }
+    check("E3: bad input gets a grammar hint", /12h, 3d, 2w/.test(bad), bad);
+    let badDate = "";
+    try { intent.parseSince("2026-02-31"); } catch (e) { badDate = e.message; }
+    check("E3: impossible date is rejected", /Invalid/.test(badDate));
+    const cut = intent.changelogTasks([mk("before", now - 5000, []), mk("after", now, []), { ...mk("open", now, []), status: "in_progress" }], now - 1000);
+    check("E3: only done tasks after the cutoff", cut.map((t) => t.id).join(",") === "after", cut.map((t) => t.id).join(","));
+
+    const cli = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "changelog", "--since", "1d"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work } });
+    check("E3: CLI prints markdown grouped by task", cli.status === 0 && /## auth tokens/.test(cli.stdout) && /\*\*Decisions\*\*/.test(cli.stdout), cli.stderr.slice(0, 200) || cli.stdout.slice(0, 200));
+    const cliJson = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "changelog", "--since", "1d", "--json"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work } });
+    let parsed = null;
+    try { parsed = JSON.parse(cliJson.stdout); } catch {}
+    check("E3: --json output", parsed?.tasks?.length === 2, cliJson.stdout.slice(0, 200));
+    const empty = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "changelog", "--since", "2099-01-01"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work } });
+    check("E3: empty range says so", /No completed tasks since/.test(empty.stdout), empty.stdout);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
 await testServer();
 await testTrustPatch();
+await testIntentMemory();
 await testAntigravityHooks();
 await testClaudeCodeHookInjection();
 await testInit();
