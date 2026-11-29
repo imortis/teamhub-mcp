@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Task, TaskStatus } from "../types.js";
 import { tasksDir } from "./paths.js";
 import { readJsonDir, readJsonFile } from "./read.js";
+import { overlapping } from "../scope.js";
 
 export const ACTIVE_STATUSES: TaskStatus[] = ["todo", "claimed", "in_progress"];
 
@@ -23,6 +24,9 @@ export function normalizeTask(raw: any): Task | null {
   if (raw.baseCommit === undefined) raw.baseCommit = null;
   if (raw.agent === undefined) raw.agent = null;
   if (!Array.isArray(raw.scope)) raw.scope = [];
+  if (!Array.isArray(raw.interfaceFiles)) raw.interfaceFiles = [];
+  if (raw.sourceIssue === undefined) raw.sourceIssue = null;
+  if (raw.source === undefined) raw.source = null;
   if (raw.declaredInterface === undefined) raw.declaredInterface = null;
   if (raw.assumptions === undefined) raw.assumptions = null;
   if (raw.completion === undefined) raw.completion = null;
@@ -73,7 +77,10 @@ export function writeTask(repoRoot: string, task: Task): string {
   return path;
 }
 
+/**
+ * Entries of `a` that overlap `b`: exact matches, globs (`src/auth/**`)
+ * matching the other side's paths, and directories containing files.
+ */
 export function overlappingScope(a: string[], b: string[]): string[] {
-  const bSet = new Set(b);
-  return a.filter((x) => bSet.has(x));
+  return overlapping(a, b);
 }

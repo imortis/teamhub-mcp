@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.0
+
+Smarter coordination, reach, and intent memory.
+
+- **`teamhub why <file>[:line]` and the `explain_line` tool.** Intent blame: the commit behind a line and the task that produced it, with its decisions. The link is a `Teamhub-Task` trailer, found even inside squash-merge bodies. Commits without one get an author-checked heuristic (owner or former owner, the commit's own files, and within 14 days of done), labelled as such. The command also handles renames, several matches, abandoned tasks (`--include-abandoned`), uncommitted lines and whole-file mode.
+- **Commit-msg hook** (installed by `init`) adds `Teamhub-Task: <id>` when you have exactly one claimed task. It is never added on hub commits, never replaces your own hook, and leaves `core.hooksPath` (husky) setups alone, printing the line to add instead.
+- **Glob scopes.** `src/auth/**`, directories and `{a,b}` patterns match in conflict detection and in the brief's scope filter.
+- **Import-aware conflicts** in `declare_task` (`importLinked`). JS/TS imports are followed in both directions at depth 1, through relative specifiers and `tsconfig`/`jsconfig` `paths`. The JSONC reader understands strings, and one relative `extends` is followed. The check stops at a 500 ms budget.
+- **Interface contract checks.** `declare_task` takes `interfaceFiles`. `get_diff_for_task` and `done` return `contractWarnings` when your own work changes another task's interface while an active task depends on it.
+- **`teamhub import-issues`.** GitHub issues become `gh<N>` tasks, storing only the title and URL, from collaborators by default. Two people importing at once produce one task per issue. Fetching completes before anything is written, and a rate limit writes nothing. Closed issues abandon unclaimed tasks and warn the owners of claimed ones. There is one commit per run.
+- **`teamhub pr-comment <taskId>`** posts a task's completion on its pull request. Auth: `gh`, then `GITHUB_TOKEN`, never stored.
+- **Claude Code Stop hook.** When an agent still owns a task with changes, it gets one nudge per session to close the task properly, with a draft completion built from the diff.
+- **Claude Code plugin** (`.claude-plugin/`): the MCP server and all hooks in one install.
+- **`teamhub agents-md [--check]`.** A managed AGENTS.md block for agents without hooks. `init --agents codex` writes it.
+
 ## 2.1.0
 
 Setup and visibility.

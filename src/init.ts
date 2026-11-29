@@ -3,6 +3,9 @@ import { delimiter, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { findRepoRoot } from "./git/repo.js";
+import { spawnSync } from "node:child_process";
+import { chmodSync } from "node:fs";
+import { syncAgentsMd } from "./mcp/tools.js";
 
 function packageRoot(): string {
   // dist/init.js -> package root is one level up.
@@ -34,8 +37,8 @@ function copyTree(src: string, dest: string, force: boolean, report: string[]): 
 // MCP config uses (`npx -y @playwright/mcp`). A bare `hub-server` command
 // only works for someone who ran `npm link`/a global install; someone who
 // only ran `npx -y teamhub-mcp init` would have nothing on PATH otherwise.
-export type AgentId = "claude" | "antigravity" | "cursor" | "opencode";
-export const ALL_AGENTS: AgentId[] = ["claude", "antigravity", "cursor", "opencode"];
+export type AgentId = "claude" | "antigravity" | "cursor" | "opencode" | "codex";
+export const ALL_AGENTS: AgentId[] = ["claude", "antigravity", "cursor", "opencode", "codex"];
 
 function onPath(names: string[]): boolean {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";").concat([""]) : [""];
@@ -66,6 +69,7 @@ export function detectAgents(): AgentId[] {
   if (onPath(["antigravity", "agy"]) || existsSync(join(home, ".gemini", "antigravity"))) found.push("antigravity");
   if (onPath(["cursor", "cursor-agent"]) || existsSync(join(home, ".cursor"))) found.push("cursor");
   if (onPath(["opencode"]) || existsSync(join(home, ".config", "opencode")) || existsSync(join(home, ".opencode"))) found.push("opencode");
+  if (onPath(["codex"]) || existsSync(join(home, ".codex"))) found.push("codex");
   return found;
 }
 
@@ -110,7 +114,52 @@ const HOOK_ENTRIES: Record<string, { command: string; entry: any }[]> = {
       entry: { matcher: "Edit|Write", hooks: [{ type: "command", command: "node hooks/claude-code/pre-edit-check.mjs" }] },
     },
   ],
+  Stop: [{ command: "hooks/claude-code/stop.mjs", entry: { hooks: [{ type: "command", command: "node hooks/claude-code/stop.mjs" }] } }],
 };
+
+const COMMIT_MSG_HOOK = `#!/bin/sh
+# teamhub: adds a Teamhub-Task trailer when you have exactly one claimed task.
+# Source: hooks/git/commit-msg.mjs. Never fails a commit.
+script="$(git rev-parse --show-toplevel)/hooks/git/commit-msg.mjs"
+[ -f "$script" ] && node "$script" "$1"
+exit 0
+`;
+
+/**
+ * Installs the commit-msg hook that adds Teamhub-Task trailers. Never
+ * replaces someone else's hook: with core.hooksPath (husky, lefthook) or an
+ * existing commit-msg hook, it prints the one line to add instead.
+ */
+function installCommitMsgHook(repoRoot: string, force: boolean, report: string[]): void {
+  const hooksPath = spawnSync("git", ["config", "--get", "core.hooksPath"], { cwd: repoRoot, encoding: "utf8" }).stdout?.trim();
+  const manual = `add this line to your commit-msg hook to get Teamhub-Task trailers: node hooks/git/commit-msg.mjs "$1"`;
+  if (hooksPath) {
+    report.push(`skipped commit-msg hook (core.hooksPath is set to ${hooksPath}): ${manual}`);
+    return;
+  }
+  const dir = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "hooks"], { cwd: repoRoot, encoding: "utf8" }).stdout?.trim();
+  if (!dir) return;
+  const file = join(dir, "commit-msg");
+  if (existsSync(file)) {
+    const cur = readFileSync(file, "utf8");
+    if (!cur.includes("teamhub") && !force) {
+      report.push(`skipped (you already have a commit-msg hook): ${manual}`);
+      return;
+    }
+    if (!cur.includes("teamhub") && force) {
+      report.push(`skipped (not replacing your own commit-msg hook, even with --force): ${manual}`);
+      return;
+    }
+  }
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, COMMIT_MSG_HOOK);
+  try {
+    chmodSync(file, 0o755);
+  } catch {
+    /* Windows: git runs hooks through its own sh regardless */
+  }
+  report.push(`wrote: ${file} (adds Teamhub-Task trailers)`);
+}
 
 /**
  * Antigravity's hooks.json, which is a different shape from Claude Code's
@@ -267,10 +316,23 @@ export function runInit(argv: string[]): void {
     }
   }
 
+  // Codex CLI has no hooks: keep a managed block in AGENTS.md instead, and
+  // print the MCP config (it lives in ~/.codex/config.toml, outside the repo).
+  if (wanted.has("codex")) {
+    try {
+      const r = syncAgentsMd(repoRoot);
+      report.push(`${r.changed ? "wrote" : "up to date"}: ${r.path} (teamhub block; refresh with teamhub agents-md)`);
+    } catch (e) {
+      report.push(`WARNING: couldn't write AGENTS.md: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    report.push('Codex: add to ~/.codex/config.toml ->  [mcp_servers.hub]  command = "npx"  args = ["-y", "teamhub-mcp@2"]');
+  }
+
   // hooks/ - copy the actual scripts from this package.
   const hooksSrc = join(pkgRoot, "hooks");
   if (existsSync(hooksSrc)) {
     copyTree(hooksSrc, join(repoRoot, "hooks"), force, report);
+    installCommitMsgHook(repoRoot, force, report);
   } else {
     report.push(`WARNING: no hooks/ found in package at ${hooksSrc} - hook scripts not copied.`);
   }
@@ -288,7 +350,7 @@ Next steps:
 Shared state lives on this repo's "hub" branch, created on the first write.
 teamhub never commits to or pushes your code branch.
 
-Using another agent? Re-run with --agents claude,antigravity,cursor,opencode
+Using another agent? Re-run with --agents claude,antigravity,cursor,opencode,codex
 (or --agents all). Antigravity reads .agents/, Cursor .cursor/mcp.json,
 OpenCode opencode.json and .opencode/plugin/.
 

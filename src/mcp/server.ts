@@ -167,12 +167,16 @@ export function buildMcpServer(): McpServer {
     {
       title: "Declare a task",
       description:
-        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to the hub branch (never your code branch). Returns `conflicts` (other declared tasks touching the same scope) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
+        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to the hub branch (never your code branch). Returns `conflicts` (other declared tasks whose scope overlaps, globs included), `importLinked` (tasks whose JS/TS files import, or are imported by, this scope's files - a collision file overlap can't see) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
       inputSchema: {
         memberName: z.string().optional().describe("Defaults to git config user.name."),
         title: z.string(),
-        scope: z.array(z.string()).describe("File paths, module names, or API routes this task will touch."),
+        scope: z.array(z.string()).describe("File paths, globs (src/auth/**), module names, or API routes this task will touch. Globs and directories match the files under them."),
         declaredInterface: z.string().optional().describe("e.g. 'POST /reconcile -> {status, exceptions[]}'."),
+        interfaceFiles: z
+          .array(z.string())
+          .optional()
+          .describe("Paths or globs that ARE this task's interface (e.g. 'src/api/types.ts'). When another task's work changes them while tasks depending on this one are active, get_diff_for_task and done warn with contractWarnings."),
         assumptions: z.string().optional(),
         dependsOn: z
           .array(z.string())
@@ -182,10 +186,10 @@ export function buildMcpServer(): McpServer {
           ),
       },
     },
-    async ({ memberName, title, scope, declaredInterface, assumptions, dependsOn }) => {
+    async ({ memberName, title, scope, declaredInterface, interfaceFiles, assumptions, dependsOn }) => {
       try {
-        const r = hub.declareTask(await cwd(), { memberName, agent: agentLabel(), title, scope, declaredInterface, assumptions, dependsOn });
-        return json(r, guide.afterDeclareTask(r.task, r.conflicts, r.recentActivityNearby, r.unknownDependencies));
+        const r = hub.declareTask(await cwd(), { memberName, agent: agentLabel(), title, scope, declaredInterface, interfaceFiles, assumptions, dependsOn });
+        return json(r, guide.afterDeclareTask(r.task, r.conflicts, r.recentActivityNearby, r.unknownDependencies, r.importLinked));
       } catch (err) {
         return errorResult(err);
       }
@@ -247,7 +251,7 @@ export function buildMcpServer(): McpServer {
     async ({ memberName, taskId, status, completion, abandonReason }) => {
       try {
         const r = hub.updateTaskStatus(await cwd(), { memberName, agent: agentLabel(), taskId, status, completion, abandonReason });
-        return json(r, guide.afterUpdateStatus(r, r.uncommittedFileWarnings));
+        return json(r, guide.afterUpdateStatus(r, r.uncommittedFileWarnings, r.contractWarnings));
       } catch (err) {
         return errorResult(err);
       }
@@ -327,7 +331,7 @@ export function buildMcpServer(): McpServer {
     async ({ taskId }) => {
       try {
         const r = hub.getDiffForTask(await cwd(), taskId);
-        return json(r, guide.afterGetDiff(taskId, r.files.length, r.baseCommit !== null));
+        return json(r, guide.afterGetDiff(taskId, r.files.length, r.baseCommit !== null, r.contractWarnings));
       } catch (err) {
         return errorResult(err);
       }
@@ -403,6 +407,28 @@ export function buildMcpServer(): McpServer {
     async ({ memberName, doc, content }) => {
       try {
         return json(hub.updatePlan(await cwd(), { memberName, doc, content }), guide.afterUpdatePlan(doc));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "explain_line",
+    {
+      title: "Explain why code looks the way it does",
+      description:
+        "Intent blame: for a line (or, without `line`, every line of a file grouped by commit), returns the commit behind it and the teamhub task that produced it, with that task's recorded decisions and reasons. Links via the commit's Teamhub-Task trailer (match \"exact\"), else by author, files and dates (match \"heuristic\"), else reports no record. No prerequisites. The right call before changing code that looks odd or deliberate, so a teammate's considered choice isn't undone by accident.",
+      inputSchema: {
+        filePath: z.string().describe("Repo-relative path."),
+        line: z.number().int().positive().optional().describe("1-based line number. Omit for the whole file."),
+        includeAbandoned: z.boolean().optional().describe("Also match abandoned tasks (default false)."),
+      },
+    },
+    async ({ filePath, line, includeAbandoned }) => {
+      try {
+        const r = hub.explainLine(await cwd(), { filePath, line, includeAbandoned });
+        return json(r, guide.afterExplainLine(r));
       } catch (err) {
         return errorResult(err);
       }

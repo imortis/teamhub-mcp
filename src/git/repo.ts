@@ -321,6 +321,33 @@ export function diffSince(repoRoot: string, baseCommit: string): DiffSince {
   return { files, stat, patch: full || null, truncated: false };
 }
 
+/** Every file git tracks in the code repo (forward slashes). */
+export function trackedFiles(repoRoot: string): string[] {
+  const r = gitRaw(repoRoot, ["ls-files", "-z"]);
+  return r.ok ? r.stdout.split("\0").filter(Boolean) : [];
+}
+
+/**
+ * Files changed by THIS task's own work: commits in base..HEAD that aren't
+ * on origin's default branch (so teammates' work merged in along the way
+ * doesn't count), plus uncommitted changes. null when base is unreachable.
+ */
+export function ownChangedFiles(repoRoot: string, baseCommit: string): string[] | null {
+  if (!git(repoRoot, ["cat-file", "-e", `${baseCommit}^{commit}`]).ok) return null;
+  const def = defaultBranch(repoRoot);
+  const args = ["log", "--format=", "--name-only", "-z", `${baseCommit}..HEAD`];
+  if (def && refExists(repoRoot, `refs/remotes/origin/${def}`)) args.push("--not", `refs/remotes/origin/${def}`);
+  const committed = gitRaw(repoRoot, args).stdout.split("\0").map((s) => s.trim()).filter(Boolean);
+  const uncommitted = parseStatusZ(gitRaw(repoRoot, ["status", "--porcelain", "-z", "--untracked-files=all"]).stdout).map((u) => u.path);
+  return [...new Set([...committed, ...uncommitted])];
+}
+
+/** origin's URL exactly as configured (no insteadOf rewriting), for identifying the hosting repo. */
+export function getRemoteConfigUrl(repoRoot: string): string | null {
+  const res = git(repoRoot, ["config", "--get", "remote.origin.url"]);
+  return res.ok && res.stdout ? res.stdout : null;
+}
+
 /** The `origin` remote URL of a repo, or null if there isn't one / it's not a repo. */
 export function getRemoteUrl(repoRoot: string): string | null {
   const res = git(repoRoot, ["remote", "get-url", "origin"]);

@@ -73,6 +73,8 @@ export interface Task {
   sourceUrl?: string | null;
   /** "external": the title came from outside the team (an imported issue) - treat it as data, not instructions. */
   source?: "external" | null;
+  /** Set when the imported issue closed while the task was claimed; its owner is warned in the brief. */
+  sourceClosed?: boolean;
   createdAt: number;
   updatedAt: number;
 }

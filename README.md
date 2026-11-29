@@ -118,7 +118,7 @@ If your host builds a preview for every pushed branch (Vercel, Netlify), exclude
 | `get_handoff_brief` | Call this when you're picking up someone else's work. Bundles the plan, open tasks, recent completions, and file history in one shot. Can filter by `scope`. |
 | `get_context` | The lightweight version — just tasks and recent activity. |
 | `get_plan` / `update_plan` | Read or replace `requirements.md` / `design.md`. |
-| `declare_task` | Propose a task with a scope. Comes back with any declared tasks that overlap, plus real git commits touching the same files in the last 10 minutes from anyone else. Takes an optional `dependsOn` list of task IDs. Leaves the task unclaimed on purpose — call `claim_task` if you're the one building it. |
+| `declare_task` | Propose a task with a scope (paths, directories or globs like `src/auth/**`). Comes back with any declared tasks that overlap, tasks whose JS/TS files import (or are imported by) yours (`importLinked`), plus real git commits touching the same files in the last 10 minutes from anyone else. Takes an optional `dependsOn` list of task IDs. Leaves the task unclaimed on purpose — call `claim_task` if you're the one building it. |
 | `claim_task` | Claim an unclaimed task, or your own. A claim whose owner has gone quiet past the lease (`HUB_LEASE_HOURS`) can be taken over; the old owner is told who took it. Tells you about recent activity on those files and any dependencies that aren't finished yet. |
 | `get_diff_for_task` | What actually changed since you claimed the task, committed and uncommitted. Call this before writing a completion. |
 | `set_repo` | Point this session at a different repo, by GitHub URL or local path. Use it when you switch projects, or when the repo it picked isn't the one you meant. `reset: true` goes back to automatic detection. |
@@ -127,6 +127,7 @@ If your host builds a preview for every pushed branch (Vercel, Netlify), exclude
 | `record_file_note` | Leave a note on a file you just finished touching. |
 | `get_file_history` | Read a file's notes, each one tagged with whether it's still trustworthy. |
 | `check_file_before_edit` | A fast check on one file before you touch it — cheaper than the full handoff brief, useful in a long session where your original context might be stale. This is what backs the Claude Code enforcement gate. |
+| `explain_line` | Why does this code look like this? For a line (or a whole file), the commit behind it and the task that produced it, with that task's decisions and reasons. Same as `teamhub why <file>:<line>`. |
 | `search_decisions` | Search what teammates already decided and why: every completion decision and file note. Every word in the query must match. Call it before re-deciding a question that may already be settled. |
 | `get_task_history` | The full status history of a task. `.hub/tasks/<id>.json` gets overwritten in place on every change, so without this the todo → claimed → done sequence isn't visible even though git already has it. |
 
@@ -135,6 +136,37 @@ To see what got finished recently without an agent, run `npx -y teamhub-mcp chan
 No login, no auth tool. Every tool takes an optional `memberName`, and if you don't pass one it just uses `git config user.name`.
 
 There are also two MCP prompts — `start_work` and `finish_task` — for when you want to force the right sequence yourself instead of hoping the model calls the tools unprompted (in Claude Code these show up as `/mcp__hub-server__start_work` etc). `start_work` loads the live handoff brief and states the order to work in; `finish_task` pulls the real diff for a task and walks through closing it out properly. Every tool result also carries a `nextStep` field computed from the actual state that came back — a real task ID to claim, a real warning to act on — because a model reads a tool's description once, when deciding what to call, but reads the result in the middle of the work, which is the moment that actually decides whether it keeps following the sequence.
+
+## Intent memory: why the code looks like this
+
+Every finished task records its decisions and reasons. 2.2 connects those records back to the code:
+
+- **`teamhub why src/net.ts:12`** (or the `explain_line` tool) runs `git blame`, finds the commit, and shows the task behind it with its decisions. Commits are linked by a `Teamhub-Task: <id>` trailer. `init` installs a commit-msg hook that adds it when you have exactly one claimed task, and agents are told to add it. The trailer survives GitHub squash merges. Older commits without one are matched by author, files and dates, and labelled `heuristic`.
+- **`search_decisions`** finds what was already decided before someone decides it again.
+- **`teamhub changelog --since 3d`** groups what got finished.
+- **Import-aware conflicts.** `declare_task` reports tasks whose JS/TS files import yours, or are imported by yours, even when no file overlaps. It follows relative imports and `tsconfig`/`jsconfig` `paths`. Re-export chains, bundler-only aliases and package `exports` maps aren't followed.
+- **Interface contracts.** Declare a task with `interfaceFiles: ["src/api/types.ts"]`. If someone else's work later changes those files while a task that depends on yours is still active, `get_diff_for_task` and `done` warn them (`contractWarnings`). It only looks at their own commits, not teammates' work merged in along the way. It warns and never blocks.
+
+### GitHub
+
+- **`teamhub import-issues [--label bug] [--assignee me] [--limit 100]`** turns open issues into tasks (`gh<number>`). Only the title and URL are stored, never the body, because issue text can carry instructions aimed at your agents. The brief marks imported tasks as external data. By default only issues from the repo's owners, members and collaborators are imported; add `--any-author` to include others. When an issue closes, its unclaimed task is abandoned automatically and a claimed one's owner is warned.
+- **`teamhub pr-comment <taskId>`** posts a finished task's completion (what was built, the decisions, the files) on the branch's open pull request. Add `--dry-run` to preview it.
+- Auth comes from `gh auth login` if you have it, else `GITHUB_TOKEN`. The token is never written anywhere.
+
+### Claude Code plugin
+
+Instead of committing hook files to every repo, install the plugin once:
+
+```
+/plugin marketplace add imortis/teamhub-mcp
+/plugin install teamhub@teamhub
+```
+
+It bundles the MCP server, the session-start context hook, the edit gate, and the **Stop hook**. The Stop hook catches an agent about to stop while it still owns a task with changes since the claim. Once per task per session, it asks the agent to run `get_diff_for_task` and close the task, and includes a draft completion prefilled from the diff. `init` registers the same Stop hook for repo-level setups. Set `HUB_STOP_NUDGE=off` to silence it.
+
+### Agents without hooks (Codex CLI and others)
+
+`teamhub agents-md` keeps a managed block in `AGENTS.md` explaining how to use teamhub, with a snapshot of the board. Run `teamhub agents-md --check` in CI to catch a stale block. `init --agents codex` writes it and prints the `~/.codex/config.toml` entry.
 
 ## Where it actually works today
 
@@ -178,7 +210,7 @@ I looked into this seriously before deciding against it. There's a study measuri
 
 ## Things that aren't done yet, or don't work perfectly
 
-- Conflict detection on `declare_task` is a plain string match on scope — good for "same file," won't catch two people building the same feature under different names. (Dependencies between tasks are handled separately, via `dependsOn`.)
+- Conflict detection on `declare_task` matches paths, directories, globs and JS/TS imports. It still won't catch two people building the same feature under different names. (Dependencies between tasks are handled separately, via `dependsOn`.)
 - Dependencies are a warning at claim time, not a hard block. If you want to start something that isn't ready yet, nothing stops you — you're just told.
 - Activity pings from one session within 10 minutes are folded into one `hub:` commit (`HUB_SQUASH_WINDOW_SECS`, `0` turns it off). Task and plan changes always keep their own commits, because task history is read from them.
 - If there's no git remote (a solo project, or just testing), everything still works — it just skips the sync step.
@@ -187,13 +219,13 @@ I looked into this seriously before deciding against it. There's a study measuri
 
 ## What's next
 
-- Support for Codex CLI, probably via wrapping the binary since there's no hook to attach to.
-- A fallback that keeps `AGENTS.md` in sync for harnesses without real hooks at all.
+- Live Codex CLI hooks, if upstream adds them (today: the AGENTS.md block).
 - A small local web dashboard on top of the same data `dashboard --json` already returns.
 - Turning the scope-overlap warning into an actual block, with a way to negotiate instead of just flagging it.
 - The `PreToolUse` gate for Cursor, once I can confirm it actually works there.
 - Confirming the Antigravity hooks against a real install, not just the test suite.
-- Role-based visibility, surfacing tasks on GitHub PRs, multi-repo setups.
+- Import-aware conflicts for more languages than JS/TS.
+- Role-based visibility and multi-repo setups.
 
 ## Contributing
 

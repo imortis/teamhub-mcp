@@ -10,11 +10,20 @@ import {
   claimTask,
   updateTaskStatus,
   leaseExpired,
+  explainLine,
+  importIssues,
+  prComment,
+  syncAgentsMd,
+  syncClosedIssues,
 } from "./mcp/tools.js";
+import { whyText } from "./why.js";
+import { createHash } from "node:crypto";
+import { readdirSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { runInit } from "./init.js";
 import { runDoctor, formatDoctor } from "./doctor.js";
 import { packageVersion } from "./mcp/server.js";
-import { findRepoRoot, getRemoteUrl, throttledFetch, hubBranch } from "./git/repo.js";
+import { findRepoRoot, getRemoteUrl, throttledFetch, hubBranch, hubWorktreePath } from "./git/repo.js";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,6 +64,15 @@ For people (no agent needed)
   teamhub done <taskId> --built "<what>" (--file <path> ... | --no-files)
                [--decision "<choice> :: <why>"] ...
   teamhub changelog [--since 7d|12h|2w|YYYY-MM-DD] [--json]
+  teamhub why <file>[:line] [--json] [--include-abandoned]
+                                           the task and decisions behind the code
+
+GitHub
+  teamhub import-issues [--label L] [--assignee A] [--limit 100] [--any-author]
+  teamhub pr-comment <taskId> [--pr N] [--dry-run]
+
+Agents without hooks
+  teamhub agents-md [--check]              keep a teamhub block in AGENTS.md
 
 Maintenance
   teamhub migrate --all-branches           import 1.x .hub/ data from every branch
@@ -171,6 +189,54 @@ try {
 
   // What finished since a point in time, grouped by task, from the
   // structured completion reports teammates already wrote.
+  // Intent blame: why does this line / file look like this?
+  if (args[0] === "why") {
+    const target = args[1];
+    if (!target || target.startsWith("--")) throw new Error("Usage: teamhub why <file>[:line] [--json] [--include-abandoned]");
+    const m = /^(.*?):(\d+)$/.exec(target);
+    const r = explainLine(startDir(), { filePath: m ? m[1] : target, line: m ? Number(m[2]) : undefined, includeAbandoned: args.includes("--include-abandoned") });
+    if (args.includes("--json")) console.log(JSON.stringify(r, null, 2));
+    else process.stdout.write(whyText(r));
+    process.exit(0);
+  }
+
+  if (args[0] === "import-issues") {
+    const limit = flag("--limit") ? Number(flag("--limit")) : 100;
+    if (!Number.isInteger(limit) || limit < 1) throw new Error("--limit must be a positive whole number");
+    const r = await importIssues(startDir(), { label: flag("--label"), assignee: flag("--assignee"), limit, anyAuthor: args.includes("--any-author") });
+    if (args.includes("--json")) console.log(JSON.stringify(r, null, 2));
+    else {
+      console.log(r.imported.length ? `Imported ${r.imported.length} issue(s) as tasks:` : "No new issues to import.");
+      for (const i of r.imported) console.log(`  ${i.taskId}  #${i.issue} ${i.title}${i.scope.length ? `  (scope: ${i.scope.join(", ")})` : ""}`);
+      if (r.skippedExisting.length) console.log(`Already imported: ${r.skippedExisting.map((n) => `#${n}`).join(", ")}`);
+      if (r.skippedUntrusted.length) console.log(`Skipped ${r.skippedUntrusted.length} issue(s) from people outside the repo's owners, members and collaborators (--any-author to include them): ${r.skippedUntrusted.map((n) => `#${n}`).join(", ")}`);
+      if (r.skippedBadTitle.length) console.log(`Skipped issues with unusable titles: ${r.skippedBadTitle.map((n) => `#${n}`).join(", ")}`);
+      for (const a of r.abandoned) console.log(`Abandoned ${a.taskId}: issue #${a.issue} was closed.`);
+      for (const w of r.ownerWarnings) console.log(`Issue #${w.issue} closed, but ${w.taskId} is claimed by ${w.owner}; they'll be warned in their brief.`);
+      if (r.pushNotice) console.log(r.pushNotice);
+    }
+    process.exit(0);
+  }
+
+  if (args[0] === "pr-comment") {
+    const taskId = args[1];
+    if (!taskId || taskId.startsWith("--")) throw new Error("Usage: teamhub pr-comment <taskId> [--pr <number>] [--dry-run]");
+    const r = await prComment(startDir(), { taskId, pr: flag("--pr") ? Number(flag("--pr")) : undefined, dryRun: args.includes("--dry-run") });
+    if (args.includes("--dry-run")) process.stdout.write(r.body);
+    else console.log(`Posted the completion of ${taskId} on PR #${r.pr}: ${r.url}`);
+    process.exit(0);
+  }
+
+  if (args[0] === "agents-md") {
+    const r = syncAgentsMd(startDir(), { check: args.includes("--check") });
+    if (args.includes("--check")) {
+      console.log(r.changed ? `${r.path} is out of date: run teamhub agents-md` : `${r.path} is up to date.`);
+      process.exit(r.changed ? 1 : 0);
+    }
+    console.log(r.changed ? `Updated the teamhub block in ${r.path}. Commit it so agents without hooks (Codex CLI and others) read it.` : `${r.path} already up to date.`);
+    process.exit(0);
+  }
+
   if (args[0] === "changelog") {
     const i = args.indexOf("--since");
     const since = i >= 0 ? args[i + 1] : "7d";
@@ -189,6 +255,26 @@ try {
   // hand-explain context.
   if (args[0] === "handoff") {
     const dir = startDir();
+    // Session start: at most hourly, mark imported tasks whose GitHub issue
+    // closed (unclaimed -> abandoned, claimed -> owner warned). Best effort,
+    // capped at 5 s, skipped entirely when nothing was imported.
+    const stamp = join(tmpdir(), `.hub-issue-sync-${createHash("sha1").update(findRepoRoot(dir)).digest("hex")}`);
+    let due = true;
+    try {
+      due = Date.now() - statSync(stamp).mtimeMs > 3600_000;
+    } catch {
+      /* never synced */
+    }
+    const tasksDir = join(hubWorktreePath(findRepoRoot(dir)), ".hub", "tasks");
+    const hasImported = existsSync(tasksDir) && readdirSync(tasksDir).some((f) => /^ghd+.json$/.test(f));
+    if (due && hasImported && process.env.HUB_ISSUE_SYNC !== "off") {
+      try {
+        writeFileSync(stamp, String(Date.now()));
+        await Promise.race([syncClosedIssues(dir), new Promise((r) => setTimeout(r, 5000))]);
+      } catch {
+        /* no GitHub access: the brief is still useful */
+      }
+    }
     const brief = getHandoffBrief(dir);
     const root = findRepoRoot(dir);
     console.log(JSON.stringify({ activeRepo: { localPath: root, remoteUrl: getRemoteUrl(root) }, ...brief }, null, 2));
