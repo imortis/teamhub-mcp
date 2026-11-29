@@ -1,6 +1,6 @@
 {
   "name": "teamhub-mcp",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "scripts": {
     "test": "node test/integration.mjs",
     "dev": "tsx watch src/index.ts",
@@ -29,6 +29,7 @@
     "dist",
     "hooks",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "repository": {

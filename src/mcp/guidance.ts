@@ -133,7 +133,7 @@ export function afterGetDiff(taskId: string, fileCount: number, hasBase: boolean
 
 export function afterGetTaskHistory(count: number): string {
   return count === 0
-    ? `No recorded history - this task has not been committed to .hub/ yet.`
+    ? `No recorded history - this task has not been committed to the hub branch yet.`
     : `This is how the task actually got to its current state. If it was abandoned and reclaimed, read the abandon reason before repeating the approach that was dropped.`;
 }
 

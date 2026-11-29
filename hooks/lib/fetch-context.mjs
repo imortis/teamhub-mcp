@@ -26,7 +26,7 @@ export function fetchHubContext(opts = {}) {
   if (!response || !response.trim()) return null;
 
   return [
-    "## Shared team handoff brief (hub-server, .hub/ in this repo)",
+    "## Shared team handoff brief (teamhub, from this repo's hub branch)",
     "",
     "This repo is shared with teammates using their own AI coding agents.",
     "This is the FULL current state: project requirements/design, what's",

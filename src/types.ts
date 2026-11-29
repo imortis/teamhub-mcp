@@ -59,8 +59,20 @@ export interface Task {
    * from the actual diff rather than the agent's memory of a long session.
    */
   baseCommit: string | null;
+  /**
+   * Lease takeovers: a claim whose owner went quiet past HUB_LEASE_HOURS can
+   * be taken over. Kept so the former owner gets a clear answer, and so
+   * later readers know whose commits belong to this task.
+   */
+  takeovers?: Takeover[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface Takeover {
+  from: string;
+  to: string;
+  at: number;
 }
 
 /** A dependency that isn't finished yet, resolved at read time. */
@@ -120,7 +132,7 @@ export interface HandoffBrief {
   requirements: string;
   design: string;
   /** Each carries `blockedBy` (empty when nothing's in the way), so you can tell what's actually startable before claiming anything. */
-  activeTasks: (Task & { blockedBy: BlockedBy[] })[];
+  activeTasks: (Task & { blockedBy: BlockedBy[]; leaseExpired: boolean })[];
   recentlyDone: Task[];
   recentlyAbandoned: Task[];
   recentActivity: ActivityEvent[];

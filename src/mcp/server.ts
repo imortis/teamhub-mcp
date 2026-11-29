@@ -7,6 +7,19 @@ import { resolveRepoRoot, resolveUrlToLocalPath } from "./repo-resolver.js";
 import { setCachedPath } from "./repo-cache.js";
 import { markSessionActive } from "./session-marker.js";
 import { findRepoRoot, getRemoteUrl } from "../git/repo.js";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** This package's version, reported in the MCP handshake. */
+export function packageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8"));
+    return String(pkg.version);
+  } catch {
+    return "0.0.0";
+  }
+}
 
 /**
  * Every tool operates on the project folder, resolved once per server
@@ -28,7 +41,7 @@ import { findRepoRoot, getRemoteUrl } from "../git/repo.js";
  *    actually decides whether the sequence gets followed.
  */
 export function buildMcpServer(): McpServer {
-  const server = new McpServer({ name: "hub-server", version: "0.2.0" });
+  const server = new McpServer({ name: "hub-server", version: packageVersion() });
 
   let resolvedDir: string | null = null;
   const cwd = async () => {
@@ -135,7 +148,7 @@ export function buildMcpServer(): McpServer {
     {
       title: "Get shared team context",
       description:
-        "Returns the current shared plan from .hub/ in this repo: all tasks (status/owner/declared interface) and recent teammate activity. Pulls the latest from git first. No prerequisites. Narrower than get_handoff_brief, which is the right call when joining a session or picking up someone else's work - this one is for a quick re-check of the task list mid-session.",
+        "Returns the current shared plan from the repo's hub branch: all tasks (status/owner/declared interface) and recent teammate activity. Pulls the latest from git first. No prerequisites. Narrower than get_handoff_brief, which is the right call when joining a session or picking up someone else's work - this one is for a quick re-check of the task list mid-session.",
       inputSchema: {},
     },
     async () => {
@@ -154,7 +167,7 @@ export function buildMcpServer(): McpServer {
     {
       title: "Declare a task",
       description:
-        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to .hub/tasks/. Returns `conflicts` (other declared tasks touching the same scope) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
+        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to the hub branch (never your code branch). Returns `conflicts` (other declared tasks touching the same scope) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
       inputSchema: {
         memberName: z.string().optional().describe("Defaults to git config user.name."),
         title: z.string(),
@@ -477,7 +490,7 @@ function registerPrompts(
         return text(
           [
             `You are working in ${repo.remoteUrl ?? repo.localPath}, a repo shared with teammates who each use their own AI coding agent.`,
-            `Their agents cannot see this session, and this session cannot see theirs. The .hub/ directory in this repo is the only thing that carries context between you.`,
+            `Their agents cannot see this session, and this session cannot see theirs. The repo's hub branch (managed by teamhub, never your code branch) is the only thing that carries context between you.`,
             "",
             intent ? `The user wants to work on: ${intent}` : `The user has not said what they want yet.`,
             "",

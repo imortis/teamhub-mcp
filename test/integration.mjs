@@ -11,7 +11,7 @@
 // Both are checked here.
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -144,9 +144,20 @@ async function testServer() {
   console.log("\nMCP server");
   const { base, work } = makeRepo();
   const client = new Client(work);
+  const codeState = () => [git(work, ["status", "--porcelain"]), git(work, ["rev-parse", "HEAD"]), git(work, ["diff", "--cached", "--name-only"])].join("|");
+  const rawCall = client.call.bind(client);
+  const invariantViolations = [];
+  client.call = async (name, args) => {
+    const before = codeState();
+    const r = await rawCall(name, args);
+    if (codeState() !== before) invariantViolations.push(name);
+    return r;
+  };
 
   try {
     const init = await client.init();
+    const pkgVersion = JSON.parse((await import("node:fs")).readFileSync(join(pkgRoot, "package.json"), "utf8")).version;
+    check("serverInfo reports the package version", init.result?.serverInfo?.version === pkgVersion, init.result?.serverInfo?.version);
     check("initialize succeeds", init.result?.serverInfo?.name === "hub-server", JSON.stringify(init.error ?? init.result?.serverInfo));
 
     const tools = (await client.send("tools/list")).result?.tools ?? [];
@@ -335,6 +346,18 @@ async function testServer() {
     // tmp root shared by every test repo - confirms nothing was ever
     // written there, across the whole suite, not just this one repo.
     check("no file escaped .hub/tasks onto disk", !existsSync(join(tmpdir(), "outside.json")));
+    const findOutside = (dir) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.name === "outside.json") return p;
+        if (e.isDirectory()) {
+          const hit = findOutside(p);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    check("no outside.json anywhere under the code working tree or .git", findOutside(work) === null, findOutside(work) ?? "");
 
     // ------------------------------------------------------------- prompts
     const prompts = (await client.send("prompts/list")).result?.prompts ?? [];
@@ -360,14 +383,19 @@ async function testServer() {
 
     check("nothing was written to stderr", client.stderr.trim() === "", client.stderr.slice(0, 300));
 
-    // Everything above should have reached the remote, not just local disk.
-    const remoteLog = git(work, ["log", "origin/main", "--oneline"]);
-    check("hub records were pushed to origin", remoteLog.includes("hub:"), remoteLog.split("\n")[0]);
+    // Everything above should have reached the remote hub branch, and
+    // nothing should have touched the code branch on origin.
+    git(work, ["fetch", "origin"]);
+    const remoteLog = git(work, ["log", "origin/hub", "--oneline"]);
+    check("hub records were pushed to origin's hub branch", remoteLog.includes("hub:"), remoteLog.split("\n")[0]);
     check(
       "commits are attributed to person AND agent",
       remoteLog.includes("Test Person via test-harness"),
       remoteLog.split("\n").find((l) => l.includes("hub:")) ?? ""
     );
+    const mainLog = git(work, ["log", "origin/main", "--oneline"]);
+    check("origin/main gained no hub: commits", !mainLog.includes("hub:"), mainLog.split("\n")[0]);
+    check("no tool call changed the code repo's index, working tree or HEAD", invariantViolations.length === 0, invariantViolations.join(", "));
   } finally {
     client.close();
     rmSync(base, { recursive: true, force: true });
@@ -381,7 +409,7 @@ function runHook(script, stdinObj, cwd, env = {}) {
     input: JSON.stringify(stdinObj),
     encoding: "utf8",
     cwd,
-    env: { ...process.env, ...env },
+    env: { ...process.env, HUB_SERVER_BIN: join(pkgRoot, "dist", "index.js"), ...env },
     timeout: 30000,
   });
   return { stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim(), status: r.status };
@@ -458,7 +486,8 @@ async function testAntigravityHooks() {
     const warn = runHook(
       "antigravity/pre-edit-check.mjs",
       { toolCall: { name: "write_to_file", args: { TargetFile: "app.js" } }, workspacePaths: [work] },
-      work
+      work,
+      { HUB_FETCH_THROTTLE_SECS: "0" }
     );
     let warnParsed = null;
     try {
@@ -515,6 +544,8 @@ async function testInit() {
 
     const hooks = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(join(work, ".agents", "hooks.json"), "utf8")));
     check("init writes .agents/hooks.json", !!hooks["hub-server"]);
+    const mcpJson = JSON.parse(readFileSync(join(work, ".mcp.json"), "utf8"));
+    check("init pins the major version (teamhub-mcp@2)", mcpJson.mcpServers.hub.args.includes("teamhub-mcp@2"), JSON.stringify(mcpJson.mcpServers.hub.args));
     check("hooks.json uses Antigravity event names", !!hooks["hub-server"].PreInvocation && !!hooks["hub-server"].PreToolUse);
     check(
       "hooks.json matches Antigravity's own edit tool names",
@@ -599,15 +630,17 @@ async function testTrustPatch() {
   const hub = await import("../dist/mcp/tools.js");
   const repo = await import("../dist/git/repo.js");
 
-  // Bug 1: staged user work must stay staged and out of the hub commit.
+  // Bug 1: staged user work must stay staged and out of every hub commit.
   {
     const { base, work } = makeRepo();
     try {
       writeFileSync(join(work, "secret-wip.js"), "half done\n");
       git(work, ["add", "secret-wip.js"]);
+      const headBefore = git(work, ["rev-parse", "HEAD"]);
       hub.logActivity(work, { kind: "ping", detail: "x" });
-      const hubFiles = git(work, ["show", "--name-only", "--format=", "HEAD"]);
-      check("bug 1: staged file is not swept into the hub commit", !hubFiles.includes("secret-wip.js"), hubFiles);
+      check("bug 1: code HEAD is untouched by a hub write", git(work, ["rev-parse", "HEAD"]) === headBefore);
+      const hubFiles = git(work, ["show", "--name-only", "--format=", "hub"]);
+      check("bug 1: staged file is not in the hub commit", !hubFiles.includes("secret-wip.js"), hubFiles);
       check("bug 1: staged file is still staged afterwards", git(work, ["diff", "--cached", "--name-only"]).includes("secret-wip.js"));
     } finally {
       rmSync(base, { recursive: true, force: true });
@@ -622,23 +655,24 @@ async function testTrustPatch() {
       git(work, ["add", "local-only.js"]);
       git(work, ["commit", "-m", "wip not ready"]);
       const r = hub.logActivity(work, { kind: "ping", detail: "x" });
-      const remoteLog = git(work, ["log", "--format=%s", "origin/main"]);
-      check("bug 2: unpushed user commit stays off the remote", !remoteLog.includes("wip not ready"), remoteLog);
-      check("bug 2: response carries a pushNotice naming the held push", typeof r.pushNotice === "string" && r.pushNotice.includes("local-only.js"), r.pushNotice);
-      check("bug 2: the hub record still exists locally", git(work, ["log", "-1", "--format=%s"]).startsWith("hub:"));
+      git(work, ["fetch", "origin"]);
+      const remoteMain = git(work, ["log", "--format=%s", "origin/main"]);
+      check("bug 2: unpushed user commit stays off the remote", !remoteMain.includes("wip not ready"), remoteMain);
+      check("bug 2: the hub record is shared on origin's hub branch", git(work, ["log", "-1", "--format=%s", "origin/hub"]).startsWith("hub:"));
+      check("bug 2: no pushNotice needed - the hub branch never carries user code", r.pushNotice === undefined, r.pushNotice);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
   }
 
-  // The push guard must not block a brand-new branch with no user commits.
+  // A never-pushed code branch stays unpushed after hub writes.
   {
     const { base, work } = makeRepo();
     try {
       git(work, ["checkout", "-q", "-b", "feature-empty"]);
-      const r = hub.logActivity(work, { kind: "ping", detail: "x" });
+      hub.logActivity(work, { kind: "ping", detail: "x" });
       const remoteBranches = git(work, ["ls-remote", "--heads", "origin"]);
-      check("push guard allows a hub write on a never-pushed branch with no user commits", r.pushNotice === undefined && remoteBranches.includes("feature-empty"), r.pushNotice ?? remoteBranches);
+      check("hub writes never push the code branch", !remoteBranches.includes("feature-empty") && remoteBranches.includes("refs/heads/hub"), remoteBranches);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -706,28 +740,7 @@ async function testTrustPatch() {
     }
   }
 
-  // Upgrade notice: a remote `hub` branch means teammates run 2.0.
-  {
-    const { base, work } = makeRepo();
-    try {
-      const plain = hub.getHandoffBrief(work);
-      check("no upgrade notice without a remote hub branch", plain.upgradeNotice === undefined, plain.upgradeNotice);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  }
-  {
-    const { base, work } = makeRepo();
-    try {
-      git(work, ["push", "origin", "HEAD:refs/heads/hub"]);
-      const brief = hub.getHandoffBrief(work);
-      check("upgrade notice appears when the remote has a hub branch", /teamhub-mcp 2\.0/.test(brief.upgradeNotice ?? ""), brief.upgradeNotice);
-      const ctx = hub.getContext(work);
-      check("get_context carries the upgrade notice too", typeof ctx.upgradeNotice === "string");
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  }
+
 }
 
 // ------------------------------------------------- 1.6 intent memory: E2 + E3
@@ -802,9 +815,503 @@ async function testIntentMemory() {
   }
 }
 
+// ------------------------------------------------------ 2.0 hub branch storage
+
+/** A second clone of the same remote, with its own identity. */
+function cloneAs(base, dirName, name) {
+  const dir = join(base, dirName);
+  git(base, ["clone", "-q", join(base, "remote.git"), dirName]);
+  git(dir, ["config", "user.name", name]);
+  git(dir, ["config", "user.email", `${dirName}@example.com`]);
+  return dir;
+}
+
+function cleanup(base) {
+  try {
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch {
+    /* a detached background fetch may still hold a file on Windows */
+  }
+}
+
+function goOffline(work, base) {
+  git(work, ["remote", "set-url", "origin", join(base, "missing-remote.git")]);
+}
+function goOnline(work, base) {
+  git(work, ["remote", "set-url", "origin", join(base, "remote.git")]);
+}
+
+const rejects = (fn, pattern) => {
+  try {
+    fn();
+    return "did not throw";
+  } catch (e) {
+    return pattern.test(String(e.message)) ? true : String(e.message);
+  }
+};
+
+async function testHubBranch() {
+  console.log("\n2.0 hub branch storage");
+  const hub = await import("../dist/mcp/tools.js");
+  const repo = await import("../dist/git/repo.js");
+  const intentStore = await import("../dist/store/activity.js");
+
+  // R5/O13 guard: the write path refuses the code repo.
+  {
+    const { base, work } = makeRepo();
+    try {
+      writeFileSync(join(work, "staged.js"), "x\n");
+      git(work, ["add", "staged.js"]);
+      const head = git(work, ["rev-parse", "HEAD"]);
+      const r = rejects(() => repo.hubWrite(work, work, () => ({ paths: ["staged.js"], message: "hub: should never happen", result: null })), /not the teamhub hub worktree/);
+      check("guard: hubWrite on the code repo throws", r === true, String(r));
+      check("guard: no commit was made on the code branch", git(work, ["rev-parse", "HEAD"]) === head);
+      check("guard: the user's staged file is untouched", git(work, ["diff", "--cached", "--name-only"]) === "staged.js");
+      // A code branch literally named like the hub branch still fails the toplevel check.
+      git(work, ["checkout", "-q", "-b", "hub-lookalike"]);
+      process.env.HUB_BRANCH = "hub-lookalike";
+      const r2 = rejects(() => repo.assertHubWorktree(work), /not the teamhub hub worktree/);
+      delete process.env.HUB_BRANCH;
+      check("guard: a code branch named like HUB_BRANCH is still refused", r2 === true, String(r2));
+    } finally {
+      delete process.env.HUB_BRANCH;
+      cleanup(base);
+    }
+  }
+
+  // Two clones on different code branches share one hub.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      git(other, ["checkout", "-q", "-b", "feature-x"]);
+      const t = hub.declareTask(work, { title: "shared across branches", scope: ["a.js"] }).task;
+      const seen = hub.getContext(other).tasks.map((x) => x.id);
+      check("clones on different code branches see each other's tasks", seen.includes(t.id), seen.join(","));
+      const t2 = hub.declareTask(other, { title: "from the feature branch", scope: ["b.js"] }).task;
+      check("...in both directions", hub.getContext(work).tasks.some((x) => x.id === t2.id));
+      check("the worktree lives in the git common dir", existsSync(join(work, ".git", "hub-worktree", ".hub", "tasks", `${t.id}.json`)));
+      check("the code working tree has no .hub/", !existsSync(join(work, ".hub")));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Simultaneous bootstrap: two clones each create an orphan hub branch.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      hub.getContext(work); // creates A's local orphan, nothing pushed yet
+      hub.getContext(other); // B's own orphan
+      const a = hub.declareTask(work, { title: "A bootstrapped", scope: ["a.js"] }).task;
+      const b = hub.declareTask(other, { title: "B bootstrapped", scope: ["b.js"] }).task;
+      const ids = hub.getContext(work).tasks.map((x) => x.id);
+      check("simultaneous bootstrap: both clones' records survive", ids.includes(a.id) && ids.includes(b.id), ids.join(","));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Claim race through the push protocol: B claims after A's pre-write sync.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      const t = hub.declareTask(work, { title: "contested", scope: ["c.js"] }).task;
+      hub.getContext(other);
+      const hubRoot = repo.hubWorktreePath(work);
+      let runs = 0;
+      const r = rejects(
+        () =>
+          repo.hubWrite(work, hubRoot, () => {
+            runs++;
+            if (runs === 1) hub.claimTask(other, { taskId: t.id }); // B wins the race mid-write
+            const path = join(hubRoot, ".hub", "tasks", `${t.id}.json`);
+            const cur = JSON.parse(readFileSync(path, "utf8"));
+            if (cur.owner && cur.owner !== "Test Person") throw new hub.HubConflict(`Lost the race - claimed by ${cur.owner}`);
+            writeFileSync(path, JSON.stringify({ ...cur, owner: "Test Person", status: "claimed", updatedAt: Date.now() }, null, 2) + "\n");
+            return { paths: [`.hub/tasks/${t.id}.json`], message: "hub: A claims", result: null };
+          }),
+        /claimed by Other Person/
+      );
+      check("claim race: the loser gets a HubConflict naming the winner", r === true, String(r));
+      check("claim race: the mutation was re-run against fresh state", runs === 2, `${runs}`);
+      check("claim race: the loser's commit was dropped", git(hubRoot, ["rev-parse", "HEAD"]) === git(hubRoot, ["rev-parse", "origin/hub"]));
+      check("claim race: origin keeps the winner", hub.getContext(work).tasks.find((x) => x.id === t.id)?.owner === "Other Person");
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Concurrent update_plan, and an offline write followed by a conflicting one.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Bob");
+      hub.updatePlan(work, { doc: "design", content: "# Design\nv1\n" });
+      hub.getPlan(other);
+      goOffline(work, base);
+      const offline = hub.updatePlan(work, { doc: "design", content: "# Design\nA offline edit\n" });
+      check("offline write is saved locally and says so", /not shared yet/.test(offline.pushNotice ?? ""), offline.pushNotice);
+      const act = hub.logActivity(work, { kind: "offline-ping", detail: "made while offline" });
+      check("offline activity is pending too", /not shared yet/.test(act.pushNotice ?? ""), act.pushNotice);
+      hub.updatePlan(other, { doc: "design", content: "# Design\nBob's edit\n" });
+      goOnline(work, base);
+      const r = rejects(() => hub.updatePlan(work, { doc: "design", content: "# Design\nA second edit\n" }), /updated on the hub branch by Bob/);
+      check("concurrent update_plan: HubConflict names who updated the doc", r === true, String(r));
+      const plan = hub.getPlan(work);
+      check("origin's plan stands", /Bob's edit/.test(plan.design), plan.design);
+      const parked = git(work, ["for-each-ref", "--format=%(refname)", "refs/hub-pending/"]);
+      check("the conflicting offline plan edit is kept under refs/hub-pending/", parked.length > 0, parked);
+      const parkedPlan = git(work, ["show", `${parked.split("\n")[0]}:.hub/plan/design.md`]);
+      check("...with its content intact", /A offline edit/.test(parkedPlan), parkedPlan);
+      const acts = hub.getContext(other).recentActivity.map((a) => a.kind);
+      check("the non-conflicting offline activity was replayed and shared", acts.includes("offline-ping"), acts.join(","));
+      check("recentCommitters ignores parked hub refs and hub commits", repo.recentCommitters(work, { windowSeconds: 600 }).every((c) => !c.subject.startsWith("hub:")), JSON.stringify(repo.recentCommitters(work, { windowSeconds: 600 })));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Same owner updating one task from two clones.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const laptop = cloneAs(base, "laptop", "Test Person");
+      const t = hub.declareTask(work, { title: "two machines", scope: ["m.js"] }).task;
+      hub.claimTask(work, { taskId: t.id });
+      hub.getContext(laptop);
+      goOffline(laptop, base);
+      hub.updateTaskStatus(laptop, { taskId: t.id, status: "in_progress" });
+      hub.updateTaskStatus(work, { taskId: t.id, status: "done", completion: { whatWasBuilt: "done on desktop", noFileChanges: true } });
+      goOnline(laptop, base);
+      const r = rejects(() => hub.updateTaskStatus(laptop, { taskId: t.id, status: "in_progress" }), /is done/);
+      check("same owner, two clones: the stale update is re-validated and refused", r === true, String(r));
+      check("same owner, two clones: done stands", hub.getContext(laptop).tasks.find((x) => x.id === t.id)?.status === "done");
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Worktree lifecycle.
+  {
+    const { base, work } = makeRepo();
+    try {
+      hub.declareTask(work, { title: "before delete", scope: ["d.js"] });
+      goOffline(work, base);
+      const local = hub.declareTask(work, { title: "local only", scope: ["e.js"] }).task;
+      rmSync(join(work, ".git", "hub-worktree"), { recursive: true, force: true });
+      const ctx = hub.getContext(work);
+      check("deleted worktree is recreated", existsSync(join(work, ".git", "hub-worktree", ".hub")));
+      check("...and the unpushed local hub commit survived", ctx.tasks.some((x) => x.id === local.id), ctx.tasks.map((x) => x.title).join(","));
+      goOnline(work, base);
+      hub.getContext(work);
+      git(work, ["fetch", "origin"]);
+      check("the pending record is pushed on the next read", git(work, ["log", "origin/hub", "--format=%s"]).includes("local only"));
+    } finally {
+      cleanup(base);
+    }
+  }
+  {
+    const { base, work } = makeRepo();
+    try {
+      goOffline(work, base);
+      const ctx = hub.getContext(work);
+      check("unreachable remote: clear message", /state unknown/.test(ctx.syncMessage ?? ""), ctx.syncMessage);
+      check("unreachable remote: no orphan hub branch created", !git(work, ["branch", "--list", "hub"]));
+      const r = rejects(() => hub.declareTask(work, { title: "x", scope: [] }), /Can't write shared state/);
+      check("unreachable remote: writes refuse instead of inventing a hub", r === true, String(r));
+    } finally {
+      cleanup(base);
+    }
+  }
+  {
+    const { base, work } = makeRepo();
+    try {
+      const cli = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "check-file", "app.js"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work } });
+      check("hook path (check-file) works with no hub branch at all", cli.status === 0 && JSON.parse(cli.stdout).notes.length === 0, cli.stderr.slice(0, 200));
+      check("hook path never creates the hub branch or worktree", !git(work, ["branch", "--list", "hub"]) && !existsSync(join(work, ".git", "hub-worktree")));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Repo git hooks (husky/lefthook style) must not run against hub commits.
+  {
+    const { base, work } = makeRepo();
+    try {
+      mkdirSync(join(work, ".git", "hooks"), { recursive: true });
+      for (const h of ["pre-commit", "commit-msg", "pre-push"]) writeFileSync(join(work, ".git", "hooks", h), "#!/bin/sh\necho blocked >&2\nexit 1\n", { mode: 0o755 });
+      const r = hub.logActivity(work, { kind: "with-hooks", detail: "x" });
+      git(work, ["fetch", "origin"]);
+      check("failing repo hooks don't block hub commits or pushes", r.pushNotice === undefined && git(work, ["log", "-1", "--format=%s", "origin/hub"]).includes("with-hooks"), r.pushNotice);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Push failure classification.
+  check("classify: non-fast-forward", repo.classifyPushFailure(" ! [rejected]        hub -> hub (fetch first)\nerror: failed to push some refs") === "non_fast_forward");
+  check("classify: branch protection", repo.classifyPushFailure("remote: error: GH006: Protected branch update failed for refs/heads/hub.\n ! [remote rejected] hub -> hub (protected branch hook declined)") === "protected");
+  check("classify: server hook", repo.classifyPushFailure(" ! [remote rejected] hub -> hub (pre-receive hook declined)") === "hook");
+  check("classify: auth", repo.classifyPushFailure("fatal: Authentication failed for 'https://github.com/x/y.git/'") === "auth");
+  check("classify: network", repo.classifyPushFailure("fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host: github.com") === "network");
+
+  // Concurrent writers from separate processes share the lock.
+  {
+    const { base, work } = makeRepo();
+    try {
+      hub.getContext(work);
+      const script = `const hub = await import(${JSON.stringify(new URL("../dist/mcp/tools.js", import.meta.url).href)});
+for (let i = 0; i < 4; i++) hub.logActivity(process.argv[1], { kind: "p" + process.argv[2], detail: String(i) });`;
+      const run = (n) =>
+        new Promise((res) => {
+          const p = spawn(process.execPath, ["--input-type=module", "-e", script, work, String(n)], { stdio: ["ignore", "ignore", "pipe"] });
+          let err = "";
+          p.stderr.on("data", (d) => (err += d));
+          p.on("exit", (code) => res({ code, err }));
+        });
+      const results = await Promise.all([run(1), run(2), run(3)]);
+      const n = intentStore.listActivity(join(work, ".git", "hub-worktree"), 100).length;
+      check("3 concurrent processes x 4 writes: all succeed", results.every((r) => r.code === 0), results.map((r) => r.err.slice(0, 200)).join(" | "));
+      check("...and all 12 records exist", n === 12, `${n}`);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Migration from 1.x .hub/ on code branches.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const v1 = (dir, rel, obj) => {
+        mkdirSync(join(dir, rel, ".."), { recursive: true });
+        writeFileSync(join(dir, rel), typeof obj === "string" ? obj : JSON.stringify(obj, null, 2) + "\n");
+      };
+      const task = (id, status, updatedAt, title = id) => ({ id, title, scope: [], status, owner: status === "todo" ? null : "Old Timer", agent: null, declaredInterface: null, assumptions: null, completion: null, abandonReason: null, dependsOn: [], baseCommit: null, createdAt: 1, updatedAt });
+      v1(work, ".hub/tasks/oldtask.json", task("oldtask", "claimed", 100, "legacy task"));
+      v1(work, ".hub/activity/100-a1.json", { id: "a1", member: "Old Timer", agent: null, kind: "legacy", detail: "from 1.x", files: [], createdAt: 100 });
+      v1(work, ".hub/notes/app.js/100-n1.json", { id: "n1", member: "Old Timer", agent: null, filePath: "app.js", summary: "legacy note", reasoning: null, anchor: { path: "app.js", commitHash: "unknown" }, createdAt: 100 });
+      v1(work, ".hub/plan/requirements.md", "# Requirements\nlegacy reqs\n");
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "1.x hub records"]);
+      git(work, ["push", "-q", "origin", "main"]);
+      // An unchecked-out branch with a conflicting newer variant + its own plan.
+      git(work, ["checkout", "-q", "-b", "feature-old"]);
+      v1(work, ".hub/tasks/oldtask.json", task("oldtask", "done", 200, "legacy task"));
+      v1(work, ".hub/tasks/featuretask.json", task("featuretask", "todo", 150, "feature-only task"));
+      v1(work, ".hub/plan/requirements.md", "# Requirements\nfeature reqs\n");
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "feature hub records"]);
+      git(work, ["checkout", "-q", "main"]);
+
+      const head = git(work, ["rev-parse", "HEAD"]);
+      const brief = hub.getHandoffBrief(work);
+      check("migration: 1.x task appears from the current branch", brief.activeTasks.some((t) => t.id === "oldtask"));
+      check("migration: activity imported", brief.recentActivity.some((a) => a.kind === "legacy"));
+      check("migration: plan imported", /legacy reqs/.test(brief.requirements));
+      check("migration: notes imported", hub.getFileHistory(work, "app.js").notes.some((n) => n.summary === "legacy note"));
+      check("migration: code HEAD and working tree unchanged", git(work, ["rev-parse", "HEAD"]) === head && git(work, ["status", "--porcelain"]) === "");
+      const hubCommits = () => git(work, ["rev-list", "--count", "hub"]);
+      const before = hubCommits();
+      hub.getContext(work);
+      check("migration: re-run with an unchanged tree makes no new hub commit", hubCommits() === before, `${before} -> ${hubCommits()}`);
+
+      const all = hub.migrateAllBranches(work);
+      const feat = all.reports.find((r) => r.branch === "feature-old");
+      check("migrate --all-branches: unchecked-out branch imported", hub.getContext(work).tasks.some((t) => t.id === "featuretask"), JSON.stringify(feat));
+      check("migrate --all-branches: newer task variant wins", hub.getContext(work).tasks.find((t) => t.id === "oldtask")?.status === "done");
+      check("migrate --all-branches: dropped variant is listed", (feat?.lines ?? []).some((l) => /oldtask/.test(l) && /dropped the claimed/.test(l)), JSON.stringify(feat?.lines));
+      check("migrate --all-branches: differing plan saved beside the hub copy", existsSync(join(work, ".git", "hub-worktree", ".hub", "plan", "requirements.from-feature-old.md")));
+      const body = git(work, ["log", "-1", "--format=%B", "hub"]);
+      check("migration commit body lists the dropped variant", /dropped the claimed variant/.test(body), body.slice(0, 300));
+      check("migrate --all-branches: code HEAD unchanged", git(work, ["rev-parse", "HEAD"]) === head && git(work, ["branch", "--show-current"]) === "main");
+      const again = hub.migrateAllBranches(work);
+      check("migrate --all-branches is idempotent", again.reports.every((r) => !r.migrated), JSON.stringify(again.reports.map((r) => [r.branch, r.migrated])));
+
+      // History: the code-branch history of a migrated task is still visible.
+      const hist = hub.getTaskHistory(work, "oldtask");
+      check("migrated task history includes the pre-migration commit", hist.history.some((h) => h.subject === "1.x hub records"), hist.history.map((h) => h.subject).join(" / "));
+
+      // O4: a teammate still on 1.x writes to .hub/ on main after migration.
+      v1(work, ".hub/tasks/latecomer.json", task("latecomer", "todo", 300, "written by a 1.x client"));
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "1.x client wrote a task"]);
+      const ctx = hub.getContext(work);
+      check("1.x write after migration: imported", ctx.tasks.some((t) => t.id === "latecomer"));
+      check("1.x write after migration: legacy notice tells them to upgrade", /1\.x/.test(ctx.legacyNotice ?? "") && /teamhub-mcp@2/.test(ctx.legacyNotice ?? ""), ctx.legacyNotice);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Concurrent migration from two clones (O10): one migration, no duplicates.
+  {
+    const { base, work } = makeRepo();
+    try {
+      mkdirSync(join(work, ".hub", "tasks"), { recursive: true });
+      writeFileSync(join(work, ".hub", "tasks", "shared1.json"), JSON.stringify({ id: "shared1", title: "s", scope: [], status: "todo", owner: null, createdAt: 1, updatedAt: 1 }));
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "1.x"]);
+      git(work, ["push", "-q", "origin", "main"]);
+      const other = cloneAs(base, "other", "Other Person");
+      hub.getContext(work);
+      hub.getContext(other);
+      hub.logActivity(other, { kind: "after", detail: "x" });
+      git(work, ["fetch", "origin"]);
+      const migrations = git(work, ["log", "origin/hub", "--format=%s"]).split("\n").filter((s) => s.startsWith("hub: migrate")).length;
+      check("two clones migrating the same branch produce one migration commit", migrations === 1, `${migrations}`);
+      check("...and one copy of the task", hub.getContext(other).tasks.filter((t) => t.id === "shared1").length === 1);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Leases.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const t = { owner: "Alice", status: "claimed", updatedAt: 0 };
+      const H = 3600_000;
+      check("lease: held at 24h + 14m", hub.leaseExpired(t, 24 * H + 14 * 60_000) === false);
+      check("lease: expired at 24h + 16m", hub.leaseExpired(t, 24 * H + 16 * 60_000) === true);
+      check("lease: done tasks never expire", hub.leaseExpired({ ...t, status: "done" }, 100 * H) === false);
+
+      const task = hub.declareTask(work, { title: "stale claim", scope: ["s.js"] }).task;
+      hub.claimTask(work, { taskId: task.id, memberName: "Alice" });
+      const fresh = rejects(() => hub.claimTask(work, { taskId: task.id, memberName: "Bob" }), /already claimed by Alice/);
+      check("lease: an active claim can't be taken", fresh === true, String(fresh));
+      // Age the claim past the lease.
+      const hubRoot = repo.hubWorktreePath(work);
+      repo.hubWrite(work, hubRoot, () => {
+        const p = join(hubRoot, ".hub", "tasks", `${task.id}.json`);
+        const cur = JSON.parse(readFileSync(p, "utf8"));
+        writeFileSync(p, JSON.stringify({ ...cur, updatedAt: Date.now() - 25 * H }, null, 2) + "\n");
+        return { paths: [`.hub/tasks/${task.id}.json`], message: "hub: age claim (test)", result: null };
+      });
+      const brief = hub.getHandoffBrief(work);
+      check("lease: handoff brief marks the expired claim", brief.activeTasks.find((x) => x.id === task.id)?.leaseExpired === true);
+      writeFileSync(join(work, "s.js"), "new base\n");
+      git(work, ["add", "s.js"]);
+      git(work, ["commit", "-q", "-m", "move HEAD"]);
+      const taken = hub.claimTask(work, { taskId: task.id, memberName: "Bob" });
+      check("lease: takeover succeeds after expiry", taken.owner === "Bob" && taken.takenOverFrom === "Alice");
+      check("lease: takeover resets baseCommit to current HEAD", taken.baseCommit === git(work, ["rev-parse", "HEAD"]));
+      check("lease: takeover is recorded", taken.takeovers?.[0]?.from === "Alice" && taken.takeovers?.[0]?.to === "Bob");
+      check("lease: commit says who took over from whom", git(hubRoot, ["log", "-1", "--format=%s"]).includes("takes over"));
+      const old = rejects(() => hub.updateTaskStatus(work, { taskId: task.id, status: "in_progress", memberName: "Alice" }), /lease on "stale claim" expired and the task was taken over by Bob/);
+      check("lease: the former owner gets a specific HubConflict", old === true, String(old));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Tolerant reads, newest-only activity, diff parsing.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const good = hub.declareTask(work, { title: "still readable", scope: [] }).task;
+      const hubRoot = repo.hubWorktreePath(work);
+      repo.hubWrite(work, hubRoot, () => {
+        writeFileSync(join(hubRoot, ".hub", "tasks", "broken.json"), "{ not json");
+        return { paths: [".hub/tasks/broken.json"], message: "hub: plant broken record (test)", result: null };
+      });
+      const ctx = hub.getContext(work);
+      check("one corrupt record doesn't break reads", ctx.tasks.some((t) => t.id === good.id));
+      check("...and is named in syncMessage", /broken\.json/.test(ctx.syncMessage ?? ""), ctx.syncMessage);
+
+      const dir = join(base, "acts");
+      mkdirSync(join(dir, ".hub", "activity"), { recursive: true });
+      for (let i = 0; i < 200; i++) {
+        const at = 1_000_000 + i;
+        writeFileSync(join(dir, ".hub", "activity", `${at}-x${i}.json`), JSON.stringify({ id: `x${i}`, member: "m", kind: "k", detail: String(i), files: [], createdAt: at }));
+      }
+      const newest = intentStore.listActivity(dir, 25);
+      check("activity: the 25 newest of 200, in order", newest.length === 25 && newest[0].detail === "199" && newest[24].detail === "175", newest.map((a) => a.detail).slice(0, 3).join(","));
+
+      git(work, ["mv", "app.js", "renamed app.js"]);
+      writeFileSync(join(work, "a b.js"), "spaces\n");
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "rename and spaces"]);
+      const d = repo.diffSince(work, git(work, ["rev-parse", "HEAD~1"]));
+      const paths = d.files.map((f) => f.path).sort();
+      check("diffSince -z: rename and a path with spaces parse exactly", JSON.stringify(paths) === JSON.stringify(["a b.js", "renamed app.js"]), JSON.stringify(paths));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // A code directory named tasks/ is not confused with hub records, and a
+  // teammate's hub writes are not "recent code activity".
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      hub.declareTask(other, { title: "teammate's hub write", scope: ["tasks/foo.js"] });
+      const r = hub.checkFileBeforeEdit(work, "tasks/foo.js");
+      check("code tasks/ dir: no false recent-activity warning from hub records", r.recentCommitters.length === 0, JSON.stringify(r.recentCommitters));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Throttled hook fetch (R4/O11).
+  {
+    const { base, work } = makeRepo();
+    try {
+      const cli = (env = {}) => {
+        const t0 = Date.now();
+        const r = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "check-file", "app.js"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work, ...env } });
+        return { ...r, ms: Date.now() - t0 };
+      };
+      const stamp = repo.fetchStampPath(work);
+      rmSync(stamp, { force: true });
+      cli();
+      const first = existsSync(stamp) ? readFileSync(stamp, "utf8") : null;
+      cli();
+      const second = existsSync(stamp) ? readFileSync(stamp, "utf8") : null;
+      check("throttle: first hook call fetches (stamp written)", first !== null);
+      check("throttle: second call within 120 s does not fetch again", first === second);
+      cli({ HUB_FETCH_THROTTLE_SECS: "0" });
+      check("throttle: HUB_FETCH_THROTTLE_SECS=0 fetches every time", readFileSync(stamp, "utf8") !== first);
+
+      git(work, ["remote", "set-url", "origin", "http://10.255.255.1/unreachable.git"]);
+      const slow = cli({ HUB_FETCH_THROTTLE_SECS: "0" });
+      check("unreachable remote: hook returns in about 3 s, not the fetch timeout", slow.status === 0 && slow.ms < 9000, `${slow.ms} ms`);
+      writeFileSync(repo.fetchFailuresPath(work), "2");
+      goOnline(work, base);
+      const brief = hub.getHandoffBrief(work);
+      check("consecutive background fetch failures appear in the brief", /2 background fetch/.test(brief.syncMessage ?? ""), brief.syncMessage);
+      rmSync(repo.fetchFailuresPath(work), { force: true });
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Hook notes come from the hub branch ref, not the worktree.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const other = cloneAs(base, "other", "Other Person");
+      hub.recordFileNote(other, { filePath: "app.js", summary: "teammate note via origin" });
+      const r = spawnSync(process.execPath, [join(pkgRoot, "dist", "index.js"), "check-file", "app.js"], { cwd: work, encoding: "utf8", env: { ...process.env, HUB_REPO_PATH: work, HUB_FETCH_THROTTLE_SECS: "0" } });
+      let parsed = null;
+      try {
+        parsed = JSON.parse(r.stdout);
+      } catch {}
+      check("check-file reads a teammate's note from origin/hub without a worktree", parsed?.notes?.some((n) => n.summary === "teammate note via origin"), r.stdout.slice(0, 300) || r.stderr.slice(0, 300));
+      check("...and still never created the worktree", !existsSync(join(work, ".git", "hub-worktree")));
+    } finally {
+      cleanup(base);
+    }
+  }
+}
+
 await testServer();
 await testTrustPatch();
 await testIntentMemory();
+await testHubBranch();
 await testAntigravityHooks();
 await testClaudeCodeHookInjection();
 await testInit();

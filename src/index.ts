@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildMcpServer } from "./mcp/server.js";
-import { getContext, getHandoffBrief, checkFileBeforeEdit, getChangelog } from "./mcp/tools.js";
+import { getContext, getHandoffBrief, checkFileForHook, getChangelog, migrateAllBranches } from "./mcp/tools.js";
 import { runInit } from "./init.js";
-import { findRepoRoot, getRemoteUrl } from "./git/repo.js";
+import { findRepoRoot, getRemoteUrl, throttledFetch, hubBranch } from "./git/repo.js";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const args = process.argv.slice(2);
 const startDir = () => process.env.HUB_REPO_PATH || process.cwd();
@@ -88,8 +90,48 @@ try {
       console.error("Usage: hub-server check-file <path>  (or set HUB_CHECK_FILE_PATH)");
       process.exit(1);
     }
-    const result = checkFileBeforeEdit(startDir(), filePath);
+    // Runs before every edit: fetch at most once per HUB_FETCH_THROTTLE_SECS
+    // (default 120) in the background, wait at most 3 s, never touch the hub
+    // worktree. Throttled by default (--throttled-fetch is accepted but not
+    // needed), so hook copies committed by older versions behave the same.
+    const dir = startDir();
+    await throttledFetch(findRepoRoot(dir), 3000);
+    const result = checkFileForHook(dir, filePath);
     console.log(JSON.stringify(result, null, 2));
+    process.exit(0);
+  }
+
+  // One-time import of 1.x .hub/ data. The current branch migrates
+  // automatically; this covers every other local and remote branch.
+  if (args[0] === "migrate") {
+    if (!args.includes("--all-branches")) {
+      console.error("Usage: hub-server migrate --all-branches   (the current branch migrates automatically)");
+      process.exit(1);
+    }
+    const dir = startDir();
+    const { reports, syncMessage } = migrateAllBranches(dir);
+    const b = hubBranch();
+    let touched = 0;
+    for (const r of reports) {
+      if (!r.migrated && r.lines.length === 0) continue;
+      touched++;
+      console.log(`${r.branch}: imported ${r.imported} record(s)`);
+      for (const l of r.lines) console.log(`  ${l}`);
+    }
+    console.log(touched ? `\nMigrated ${touched} branch(es) into "${b}".` : `Nothing to migrate: every branch's .hub/ is already on "${b}".`);
+    const root = findRepoRoot(dir);
+    if (existsSync(join(root, ".hub"))) {
+      const note = [
+        "# Moved",
+        "",
+        `teamhub-mcp 2.0 keeps shared state on the "${b}" branch, not here. This folder is the old 1.x copy and is no longer read.`,
+        "It is safe to delete once every teammate runs teamhub-mcp 2.x: git rm -r .hub",
+        "",
+      ].join("\n");
+      writeFileSync(join(root, ".hub", "README.md"), note);
+      console.log("Your code branch still has the old .hub/ folder. Wrote .hub/README.md explaining the move; delete the folder when the whole team is on 2.x (git rm -r .hub).");
+    }
+    if (syncMessage) console.log(`(${syncMessage})`);
     process.exit(0);
   }
 } catch (err) {
@@ -98,7 +140,7 @@ try {
 
 // Default: run as a local stdio MCP server. A harness (Claude Code, Cursor,
 // Antigravity, OpenCode, ...) launches this as a subprocess with cwd set to
-// the repo; all state lives in .hub/ inside that repo and syncs via git.
+// the repo; shared state lives on the repo's hub branch and syncs via git.
 //
 // Safety net: every tool handler already catches its own errors and
 // returns them as a normal tool result (see server.ts), but this covers

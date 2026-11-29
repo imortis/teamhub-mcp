@@ -11,7 +11,9 @@ If everyone on your team is running their own AI agent session, nobody's agent k
 
 The normal fix is `git pull`, then tell your agent "look at this and build X" — which just moves the burden back onto a human, every single handoff. And it gets worse when teammates use different models: Claude, Gemini, and GPT will happily draw different conclusions from the same paragraph of context.
 
-teamhub-mcp is git-native. No hosted backend, nothing to deploy, no account to make. It's a small MCP server that each person runs locally against their own clone (the CLI is called `hub-server`). State is just JSON files under `.hub/` in the repo, and it moves around the same way your code does — `git push`, `git pull`. If you have access to the repo, you have access to the shared context. There's no separate workspace ID or token to hand out.
+teamhub-mcp is git-native. No hosted backend, nothing to deploy, no account to make. It's a small MCP server that each person runs locally against their own clone (the CLI is called `hub-server`). State is just JSON files on a dedicated `hub` branch of your repo, and it moves around the same way your code does — over `git push` and `git fetch`. If you have access to the repo, you have access to the shared context. There's no separate workspace ID or token to hand out.
+
+teamhub never commits to, stages on, merges into or pushes your code branch. It works in its own private checkout of the `hub` branch (inside `.git/`), so your working tree, index and `HEAD` are never touched, and teammates on different code branches all see the same plan.
 
 ## Getting started
 
@@ -63,18 +65,33 @@ Handoffs here are sequential — one person finishes and pushes, the next person
 ## How the data is laid out
 
 ```
-your-repo/
+hub branch (browse it on GitHub like any branch)
   .hub/
     plan/requirements.md             the why/what
     plan/design.md                   the architecture/how
     tasks/<taskId>.json              one file per task
     activity/<ts>-<id>.json          one file per activity event
     notes/<file/path>/<ts>-<id>.json one file per file note, anchored to a commit
+    migrated/<key>.json              which 1.x branches were imported
 ```
 
-hub-server only ever commits its own `.hub/` files: anything else you have staged stays staged and out of its commits. And if your branch has commits of your own that you haven't pushed yet, hub-server won't push them for you: it saves its record locally, tells you (`pushNotice` in the tool result), and the record goes out with your next push.
+The branch is checked out privately at `.git/hub-worktree` and created on first use. Set `HUB_BRANCH` to use a different name (for example if a branch-protection rule matches every branch).
 
-One file per record is the important decision here. Two people writing "at the same time" never touch the same file, so git can't produce a merge conflict from ordinary use. The one real race condition — two people claiming the same task at once — is handled explicitly: `claim_task` re-checks after a rejected push and tells you the truth instead of quietly overwriting the other person's claim.
+One file per record is the important decision here. Two people writing "at the same time" never touch the same file, so git can't produce a merge conflict from ordinary use. The real races are handled explicitly: when a push is rejected, teamhub fetches, rebases, and if two people changed the same task it re-runs the change against the newer record and re-checks the rules. So a lost claim race tells you who won, and a plan doc edited by two people tells you who edited it instead of overwriting them. Offline? Records are saved locally, the response says how many aren't shared yet (`pushNotice`), and they're pushed on your next read or write. A local record that can't be replayed is never thrown away: it's kept under `refs/hub-pending/`.
+
+### Upgrading from 1.x
+
+1.x kept `.hub/` on whatever code branch you had checked out. 2.0 imports it automatically: the first time it runs on a branch with a `.hub/` folder, it copies those records to the hub branch. When the same task differs, the newer one wins and the dropped variant is listed in the migration commit. A plan doc that differs is saved beside the hub copy. Your code branch isn't changed. For branches you don't have checked out, run `npx -y teamhub-mcp@2 migrate --all-branches`. Then everyone should re-run `npx -y teamhub-mcp@2 init --force` and restart their agent. If a teammate is still on 1.x, their records are imported and the brief carries a `legacyNotice` asking them to upgrade. Needs git 2.31 or newer.
+
+### Settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `HUB_BRANCH` | `hub` | The branch that holds shared state. |
+| `HUB_LEASE_HOURS` | `24` | A claim nobody has updated for this long (plus 15 minutes for clock skew) can be taken over with `claim_task`. Any status update, including `in_progress` → `in_progress`, renews it. |
+| `HUB_FETCH_THROTTLE_SECS` | `120` | Edit-time hooks fetch at most this often, in the background, waiting at most 3 seconds. So an edit-time warning can be up to this old. |
+
+If your host builds a preview for every pushed branch (Vercel, Netlify), exclude the hub branch, or every teamhub write triggers a build.
 
 ## The tools
 
@@ -84,7 +101,7 @@ One file per record is the important decision here. Two people writing "at the s
 | `get_context` | The lightweight version — just tasks and recent activity. |
 | `get_plan` / `update_plan` | Read or replace `requirements.md` / `design.md`. |
 | `declare_task` | Propose a task with a scope. Comes back with any declared tasks that overlap, plus real git commits touching the same files in the last 10 minutes from anyone else. Takes an optional `dependsOn` list of task IDs. Leaves the task unclaimed on purpose — call `claim_task` if you're the one building it. |
-| `claim_task` | Claim an unclaimed task, or your own. Tells you about recent activity on those files and any dependencies that aren't finished yet. |
+| `claim_task` | Claim an unclaimed task, or your own. A claim whose owner has gone quiet past the lease (`HUB_LEASE_HOURS`) can be taken over; the old owner is told who took it. Tells you about recent activity on those files and any dependencies that aren't finished yet. |
 | `get_diff_for_task` | What actually changed since you claimed the task, committed and uncommitted. Call this before writing a completion. |
 | `set_repo` | Point this session at a different repo, by GitHub URL or local path. Use it when you switch projects, or when the repo it picked isn't the one you meant. `reset: true` goes back to automatic detection. |
 | `update_task_status` | Move a task forward. Only the task's owner can change a claimed task. Marking it `done` needs a structured completion with the files changed (or `noFileChanges: true` for work that touched no files), not a one-liner. Marking it `abandoned` needs a reason — that way a half-finished task doesn't just look stuck forever, and it becomes claimable again. A done task is final, apart from its owner correcting the report. |

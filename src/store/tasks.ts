@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Task, TaskStatus } from "../types.js";
 import { tasksDir } from "./paths.js";
+import { readJsonDir, readJsonFile } from "./read.js";
 
 export const ACTIVE_STATUSES: TaskStatus[] = ["todo", "claimed", "in_progress"];
 
@@ -12,7 +13,8 @@ export const ACTIVE_STATUSES: TaskStatus[] = ["todo", "claimed", "in_progress"];
  * that now only looks at `completion` - old records still show up, just
  * wrapped into the new shape instead of losing their content.
  */
-function normalize(raw: any): Task {
+export function normalizeTask(raw: any): Task | null {
+  if (typeof raw.id !== "string" || typeof raw.status !== "string") return null;
   if (!raw.completion && typeof raw.rationale === "string" && raw.rationale) {
     raw.completion = { whatWasBuilt: raw.rationale, decisions: [], filesChanged: [] };
   }
@@ -20,16 +22,17 @@ function normalize(raw: any): Task {
   if (!Array.isArray(raw.dependsOn)) raw.dependsOn = [];
   if (raw.baseCommit === undefined) raw.baseCommit = null;
   if (raw.agent === undefined) raw.agent = null;
+  if (!Array.isArray(raw.scope)) raw.scope = [];
+  if (raw.declaredInterface === undefined) raw.declaredInterface = null;
+  if (raw.assumptions === undefined) raw.assumptions = null;
+  if (raw.completion === undefined) raw.completion = null;
+  if (typeof raw.updatedAt !== "number") raw.updatedAt = typeof raw.createdAt === "number" ? raw.createdAt : 0;
+  if (typeof raw.createdAt !== "number") raw.createdAt = raw.updatedAt;
   return raw as Task;
 }
 
 export function listTasks(repoRoot: string): Task[] {
-  const dir = tasksDir(repoRoot);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
-    .map((f) => normalize(JSON.parse(readFileSync(join(dir, f), "utf8"))))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return readJsonDir(tasksDir(repoRoot), normalizeTask).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 /**
@@ -60,7 +63,7 @@ export function getTask(repoRoot: string, id: string): Task | null {
   if (!isSafeId(id)) return null;
   const path = join(tasksDir(repoRoot), `${id}.json`);
   if (!existsSync(path)) return null;
-  return normalize(JSON.parse(readFileSync(path, "utf8")));
+  return readJsonFile(path, normalizeTask);
 }
 
 export function writeTask(repoRoot: string, task: Task): string {

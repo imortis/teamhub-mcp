@@ -33,7 +33,7 @@ export default async function hubContextPlugin({ client }: { client: any }) {
         const brief = JSON.parse(stdout);
 
         const text = [
-          "## Shared team handoff brief (hub-server, .hub/ in this repo)",
+          "## Shared team handoff brief (teamhub, from this repo's hub branch)",
           "",
           "This repo is shared with teammates using their own AI coding agents.",
           "This is the FULL current state: requirements/design, what's still to",

@@ -35,7 +35,7 @@ function copyTree(src: string, dest: string, force: boolean, report: string[]): 
 // only ran `npx -y teamhub-mcp init` would have nothing on PATH otherwise.
 const DEFAULT_MCP_JSON = {
   mcpServers: {
-    hub: { type: "stdio", command: "npx", args: ["-y", "teamhub-mcp"] },
+    hub: { type: "stdio", command: "npx", args: ["-y", "teamhub-mcp@2"] },
   },
 };
 
