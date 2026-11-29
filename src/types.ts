@@ -21,6 +21,8 @@ export interface TaskCompletion {
   whatWasBuilt: string;
   decisions: Decision[];
   filesChanged: FileChange[];
+  /** Set when the work genuinely changed no files (research, docs kept elsewhere); lets "done" pass with an empty filesChanged. */
+  noFileChanges?: boolean;
   knownLimitations?: string;
   nextSteps?: string;
 }

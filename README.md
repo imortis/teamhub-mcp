@@ -72,6 +72,8 @@ your-repo/
     notes/<file/path>/<ts>-<id>.json one file per file note, anchored to a commit
 ```
 
+hub-server only ever commits its own `.hub/` files: anything else you have staged stays staged and out of its commits. And if your branch has commits of your own that you haven't pushed yet, hub-server won't push them for you: it saves its record locally, tells you (`pushNotice` in the tool result), and the record goes out with your next push.
+
 One file per record is the important decision here. Two people writing "at the same time" never touch the same file, so git can't produce a merge conflict from ordinary use. The one real race condition — two people claiming the same task at once — is handled explicitly: `claim_task` re-checks after a rejected push and tells you the truth instead of quietly overwriting the other person's claim.
 
 ## The tools
@@ -85,7 +87,7 @@ One file per record is the important decision here. Two people writing "at the s
 | `claim_task` | Claim an unclaimed task, or your own. Tells you about recent activity on those files and any dependencies that aren't finished yet. |
 | `get_diff_for_task` | What actually changed since you claimed the task, committed and uncommitted. Call this before writing a completion. |
 | `set_repo` | Point this session at a different repo, by GitHub URL or local path. Use it when you switch projects, or when the repo it picked isn't the one you meant. `reset: true` goes back to automatic detection. |
-| `update_task_status` | Move a task forward. Marking it `done` needs a structured completion, not a one-liner. Marking it `abandoned` needs a reason — that way a half-finished task doesn't just look stuck forever, and it becomes claimable again. |
+| `update_task_status` | Move a task forward. Only the task's owner can change a claimed task. Marking it `done` needs a structured completion with the files changed (or `noFileChanges: true` for work that touched no files), not a one-liner. Marking it `abandoned` needs a reason — that way a half-finished task doesn't just look stuck forever, and it becomes claimable again. A done task is final, apart from its owner correcting the report. |
 | `log_activity` | "Here's what I'm doing right now." Use `kind: "pivoted"` if you're changing approach mid-task without abandoning it. |
 | `record_file_note` | Leave a note on a file you just finished touching. |
 | `get_file_history` | Read a file's notes, each one tagged with whether it's still trustworthy. |

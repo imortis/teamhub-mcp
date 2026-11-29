@@ -585,7 +585,153 @@ async function testClaudeCodeHookInjection() {
   }
 }
 
+// ------------------------------------------------- 1.5.2 trust patch regressions
+//
+// Each block reproduces a bug found by driving the real tool functions
+// against a throwaway repo, then asserts the fixed behavior:
+//   1. a hub write committed the user's staged files (commit took the index)
+//   2. a hub write pushed the user's unpushed commits (push took the branch)
+//   3. the "is it pushed?" check said yes on a never-pushed branch
+//   4. any member could close anyone's task with an empty report
+
+async function testTrustPatch() {
+  console.log("\n1.5.2 trust patch");
+  const hub = await import("../dist/mcp/tools.js");
+  const repo = await import("../dist/git/repo.js");
+
+  // Bug 1: staged user work must stay staged and out of the hub commit.
+  {
+    const { base, work } = makeRepo();
+    try {
+      writeFileSync(join(work, "secret-wip.js"), "half done\n");
+      git(work, ["add", "secret-wip.js"]);
+      hub.logActivity(work, { kind: "ping", detail: "x" });
+      const hubFiles = git(work, ["show", "--name-only", "--format=", "HEAD"]);
+      check("bug 1: staged file is not swept into the hub commit", !hubFiles.includes("secret-wip.js"), hubFiles);
+      check("bug 1: staged file is still staged afterwards", git(work, ["diff", "--cached", "--name-only"]).includes("secret-wip.js"));
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // Bug 2: an unpushed code commit must not be published by a hub write.
+  {
+    const { base, work } = makeRepo();
+    try {
+      writeFileSync(join(work, "local-only.js"), "not ready\n");
+      git(work, ["add", "local-only.js"]);
+      git(work, ["commit", "-m", "wip not ready"]);
+      const r = hub.logActivity(work, { kind: "ping", detail: "x" });
+      const remoteLog = git(work, ["log", "--format=%s", "origin/main"]);
+      check("bug 2: unpushed user commit stays off the remote", !remoteLog.includes("wip not ready"), remoteLog);
+      check("bug 2: response carries a pushNotice naming the held push", typeof r.pushNotice === "string" && r.pushNotice.includes("local-only.js"), r.pushNotice);
+      check("bug 2: the hub record still exists locally", git(work, ["log", "-1", "--format=%s"]).startsWith("hub:"));
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // The push guard must not block a brand-new branch with no user commits.
+  {
+    const { base, work } = makeRepo();
+    try {
+      git(work, ["checkout", "-q", "-b", "feature-empty"]);
+      const r = hub.logActivity(work, { kind: "ping", detail: "x" });
+      const remoteBranches = git(work, ["ls-remote", "--heads", "origin"]);
+      check("push guard allows a hub write on a never-pushed branch with no user commits", r.pushNotice === undefined && remoteBranches.includes("feature-empty"), r.pushNotice ?? remoteBranches);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // Bug 3: pushed-check on new branches and renamed upstreams.
+  {
+    const { base, work } = makeRepo();
+    try {
+      git(work, ["checkout", "-q", "-b", "feature"]);
+      check("bug 3: file already on origin/main counts as pushed on a new branch", repo.checkFileCommitStatus(work, "app.js") === "committed_and_pushed", repo.checkFileCommitStatus(work, "app.js"));
+      writeFileSync(join(work, "feat.js"), "x\n");
+      git(work, ["add", "feat.js"]);
+      git(work, ["commit", "-m", "feat"]);
+      check("bug 3: commit on a never-pushed branch is not pushed", repo.checkFileCommitStatus(work, "feat.js") === "committed_not_pushed", repo.checkFileCommitStatus(work, "feat.js"));
+      git(work, ["push", "origin", "feature:renamed-upstream"]);
+      check("bug 3: pushed under a different upstream name counts as pushed", repo.checkFileCommitStatus(work, "feat.js") === "committed_and_pushed", repo.checkFileCommitStatus(work, "feat.js"));
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // Bug 4: transition table.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const rejects = (fn, pattern) => {
+        try {
+          fn();
+          return false;
+        } catch (e) {
+          return pattern.test(String(e.message));
+        }
+      };
+      const t = hub.declareTask(work, { title: "t", scope: ["a.js"] }).task;
+      check("bug 4: an unclaimed task can't jump to done", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "done", completion: { whatWasBuilt: "x", noFileChanges: true } }), /claim it with claim_task/));
+      check("bug 4: status 'claimed' via update_task_status points at claim_task", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "claimed" }), /use claim_task/));
+
+      hub.claimTask(work, { taskId: t.id, memberName: "Alice" });
+      check("bug 4: a non-owner can't close someone else's task", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: "Mallory", completion: { whatWasBuilt: "x", noFileChanges: true } }), /owned by Alice/));
+      check("bug 4: done without a completion is rejected", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: "Alice" }), /needs a completion/));
+      check("bug 4: done with no files and no noFileChanges is rejected", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: "Alice", completion: { whatWasBuilt: "x" } }), /noFileChanges/));
+      check("bug 4: owner can't push a claimed task back to todo", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "todo", memberName: "Alice" }), /abandoned/));
+
+      const prog1 = hub.updateTaskStatus(work, { taskId: t.id, status: "in_progress", memberName: "Alice" });
+      const prog2 = hub.updateTaskStatus(work, { taskId: t.id, status: "in_progress", memberName: "Alice" });
+      check("bug 4: owner progress updates (in_progress -> in_progress) are allowed", prog1.status === "in_progress" && prog2.status === "in_progress");
+
+      const done = hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: "Alice", completion: { whatWasBuilt: "research only", noFileChanges: true } });
+      check("bug 4: done with noFileChanges: true passes and is stored", done.status === "done" && done.completion?.noFileChanges === true);
+      check("bug 4: a done task can't be reclaimed", rejects(() => hub.claimTask(work, { taskId: t.id, memberName: "Bob" }), /already done/));
+      check("bug 4: a non-owner can't reopen a done task", rejects(() => hub.updateTaskStatus(work, { taskId: t.id, status: "in_progress", memberName: "Bob" }), /is done/));
+      const amended = hub.updateTaskStatus(work, { taskId: t.id, status: "done", memberName: "Alice", completion: { whatWasBuilt: "research, corrected", noFileChanges: true } });
+      check("bug 4: the owner may resubmit a corrected completion", amended.completion?.whatWasBuilt === "research, corrected");
+
+      const u = hub.declareTask(work, { title: "u", scope: ["b.js"] }).task;
+      check("bug 4: abandoning without a reason is rejected", rejects(() => hub.updateTaskStatus(work, { taskId: u.id, status: "abandoned" }), /abandonReason/));
+      hub.claimTask(work, { taskId: u.id, memberName: "Alice" });
+      const dropped = hub.updateTaskStatus(work, { taskId: u.id, status: "abandoned", memberName: "Alice", abandonReason: "wrong approach" });
+      check("bug 4: abandoning releases ownership", dropped.owner === null);
+      const reclaimed = hub.claimTask(work, { taskId: u.id, memberName: "Bob" });
+      check("bug 4: an abandoned task can be claimed by someone else", reclaimed.owner === "Bob");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // Upgrade notice: a remote `hub` branch means teammates run 2.0.
+  {
+    const { base, work } = makeRepo();
+    try {
+      const plain = hub.getHandoffBrief(work);
+      check("no upgrade notice without a remote hub branch", plain.upgradeNotice === undefined, plain.upgradeNotice);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+  {
+    const { base, work } = makeRepo();
+    try {
+      git(work, ["push", "origin", "HEAD:refs/heads/hub"]);
+      const brief = hub.getHandoffBrief(work);
+      check("upgrade notice appears when the remote has a hub branch", /teamhub-mcp 2\.0/.test(brief.upgradeNotice ?? ""), brief.upgradeNotice);
+      const ctx = hub.getContext(work);
+      check("get_context carries the upgrade notice too", typeof ctx.upgradeNotice === "string");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+}
+
 await testServer();
+await testTrustPatch();
 await testAntigravityHooks();
 await testClaudeCodeHookInjection();
 await testInit();

@@ -76,11 +76,18 @@ export function checkFileCommitStatus(repoRoot: string, filePath: string): FileC
   const status = git(repoRoot, ["status", "--porcelain", "--", filePath]);
   if (status.stdout) return "uncommitted";
 
-  const branch = currentBranch(repoRoot);
   if (!hasRemote(repoRoot)) return "committed_not_pushed"; // no remote to push to at all
 
-  const ahead = git(repoRoot, ["rev-list", "--count", `origin/${branch}..HEAD`, "--", filePath]);
-  if (ahead.ok && ahead.stdout !== "0") return "committed_not_pushed";
+  // "Pushed" means every commit on HEAD that touches this file is already
+  // on some remote-tracking ref. This used to compare against
+  // origin/<current branch>, which doesn't exist on a branch that was never
+  // pushed: rev-list then failed and the code fell through to "pushed" -
+  // exactly backwards on the most common case, a brand-new feature branch.
+  // `--not --remotes` also handles a branch whose file changes are already
+  // on origin/main, and an upstream with a different name.
+  const ahead = git(repoRoot, ["rev-list", "--count", "HEAD", "--not", "--remotes", "--", filePath]);
+  if (!ahead.ok) return "committed_not_pushed"; // can't verify - never claim it's shared
+  if (ahead.stdout !== "0") return "committed_not_pushed";
 
   return "committed_and_pushed";
 }
@@ -226,6 +233,33 @@ export function getMemberName(repoRoot: string): string {
   return userInfo().username;
 }
 
+const upgradeNoticeCache = new Map<string, string | null>();
+
+/**
+ * teamhub-mcp 2.0 moves shared state to a dedicated `hub` branch. A 1.5.x
+ * client keeps writing `.hub/` on the code branch, so teammates on 2.0
+ * would never see its records (and it would never see theirs). If the
+ * remote already has that branch, say so. Checked once per process and
+ * repo; a failed or absent check stays silent.
+ */
+export function hubBranchUpgradeNotice(repoRoot: string): string | null {
+  if (upgradeNoticeCache.has(repoRoot)) return upgradeNoticeCache.get(repoRoot) ?? null;
+  let notice: string | null = null;
+  if (hasRemote(repoRoot)) {
+    const res = spawnSync("git", ["ls-remote", "--exit-code", "--heads", "origin", "hub"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (res.status === 0) {
+      notice =
+        "This repo's remote has a `hub` branch, which means teammates are on teamhub-mcp 2.0 or later. This 1.5.x version writes to .hub/ on your code branch, so they won't see your records and you won't see theirs. Upgrade: npx -y teamhub-mcp@latest init --force, then restart your agent.";
+    }
+  }
+  upgradeNoticeCache.set(repoRoot, notice);
+  return notice;
+}
+
 function hasRemote(repoRoot: string): boolean {
   return git(repoRoot, ["remote"]).stdout.length > 0;
 }
@@ -284,12 +318,32 @@ export function assertSingleLineField(fieldName: string, value: string): string 
   return value;
 }
 
+/**
+ * Files touched by local commits that no remote-tracking ref has yet,
+ * excluding hub-server's own `.hub/` records. A non-empty result means
+ * pushing this branch would also publish the user's own unpushed code.
+ */
+export function unpushedNonHubFiles(repoRoot: string): string[] {
+  const res = git(repoRoot, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes"]);
+  if (!res.ok) return ["(could not determine unpushed commits)"];
+  const files = new Set(
+    res.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith(".hub/"))
+  );
+  return [...files];
+}
+
+/** Set on a commitAndPush result when the push was held back to protect unpushed user code. */
+export const PUSH_HELD_PREFIX = "Hub record committed locally but NOT pushed";
+
 export function commitAndPush(
   repoRoot: string,
   paths: string[],
   message: string,
   onConflict?: () => void
-): { pushed: boolean; message?: string } {
+): { pushed: boolean; message?: string; held?: boolean } {
   assertSingleLineField("commit message", message);
   const add = git(repoRoot, ["add", "--", ...paths]);
   if (!add.ok) throw new Error(`git add failed: ${add.stderr}`);
@@ -297,10 +351,29 @@ export function commitAndPush(
   const status = git(repoRoot, ["status", "--porcelain", "--", ...paths]);
   if (!status.stdout) return { pushed: false, message: "nothing to commit" };
 
-  const commit = git(repoRoot, ["commit", "-m", message]);
+  // `--only -- <paths>` commits exactly these paths and leaves everything
+  // else the user has staged untouched in the index. A plain `commit -m`
+  // commits the whole index, which swept a user's half-finished staged
+  // files into a `hub:` commit (and then pushed them).
+  const commit = git(repoRoot, ["commit", "--only", "-m", message, "--", ...paths]);
   if (!commit.ok) throw new Error(`git commit failed: ${commit.stderr}`);
 
   if (!hasRemote(repoRoot)) return { pushed: false, message: "no git remote configured - committed locally only" };
+
+  // `git push origin <branch>` pushes every local commit on the branch, not
+  // just the hub record. If the user has unpushed commits of their own,
+  // pushing would publish their work-in-progress, so hold the push back and
+  // say so instead. The record is safe locally and goes out with the user's
+  // next push.
+  const userFiles = unpushedNonHubFiles(repoRoot);
+  if (userFiles.length > 0) {
+    const shown = userFiles.slice(0, 5).join(", ") + (userFiles.length > 5 ? `, +${userFiles.length - 5} more` : "");
+    return {
+      pushed: false,
+      held: true,
+      message: `${PUSH_HELD_PREFIX}: this branch has unpushed commits of your own (${shown}), and pushing would publish them. Teammates won't see this record until you push the branch yourself.`,
+    };
+  }
 
   const branch = currentBranch(repoRoot);
   const MAX_ATTEMPTS = 3;

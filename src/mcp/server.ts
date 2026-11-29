@@ -209,7 +209,7 @@ export function buildMcpServer(): McpServer {
     {
       title: "Update task status",
       description:
-        "Moves a task to a new status and, for 'done', stores the permanent design record teammates inherit. Requires a claimed task; for status 'done' it also requires a prior get_diff_for_task call, because `completion.filesChanged` must come from the real diff rather than recollection of a long session. `completion` uses a fixed shape rather than a prose summary - a structured record survives being read by a different model later, where prose gets reinterpreted: whatWasBuilt (1-3 sentences), decisions (each with decision/why/alternativesConsidered), filesChanged (each with path/purpose), knownLimitations, nextSteps. Status 'abandoned' with `abandonReason` is the correct call when changing direction without finishing - it makes the task reclaimable and shows the dead end honestly, where a task silently left 'in_progress' reads to everyone else as still being worked on. A response containing `uncommittedFileWarnings` means the listed code is not actually pushed and teammates will not see it.",
+        "Moves a task to a new status and, for 'done', stores the permanent design record teammates inherit. Requires a claimed task; for status 'done' it also requires a prior get_diff_for_task call, because `completion.filesChanged` must come from the real diff rather than recollection of a long session. `completion` uses a fixed shape rather than a prose summary - a structured record survives being read by a different model later, where prose gets reinterpreted: whatWasBuilt (1-3 sentences), decisions (each with decision/why/alternativesConsidered), filesChanged (each with path/purpose), knownLimitations, nextSteps. Status 'abandoned' with `abandonReason` is the correct call when changing direction without finishing - it makes the task reclaimable and shows the dead end honestly, where a task silently left 'in_progress' reads to everyone else as still being worked on. A response containing `uncommittedFileWarnings` means the listed code is not actually pushed and teammates will not see it. Enforced rules: only the task's owner can change a claimed or in-progress task; an unclaimed task must be claimed with claim_task before it can move to in_progress or done (anyone may abandon it with a reason); 'done' requires whatWasBuilt plus filesChanged (or noFileChanges: true); 'abandoned' requires abandonReason and releases the task; a done task is final except that its owner may resubmit a corrected completion. A `pushNotice` in the response means the record was saved locally but not pushed, because pushing would have published your own unpushed commits.",
       inputSchema: {
         memberName: z.string().optional(),
         taskId: z.string(),
@@ -219,12 +219,16 @@ export function buildMcpServer(): McpServer {
             whatWasBuilt: z.string(),
             decisions: z.array(decisionSchema).optional(),
             filesChanged: z.array(fileChangeSchema).optional(),
+            noFileChanges: z
+              .boolean()
+              .optional()
+              .describe("Set true only when the work genuinely changed no files in this repo (research, docs kept elsewhere); lets 'done' pass with an empty filesChanged."),
             knownLimitations: z.string().optional(),
             nextSteps: z.string().optional(),
           })
           .optional()
-          .describe("Required in practice when status is 'done'. Build filesChanged from get_diff_for_task output."),
-        abandonReason: z.string().optional().describe("Required in practice when status is 'abandoned' - why you stopped without finishing."),
+          .describe("Required when status is 'done'. Build filesChanged from get_diff_for_task output."),
+        abandonReason: z.string().optional().describe("Required when status is 'abandoned' - why you stopped without finishing."),
       },
     },
     async ({ memberName, taskId, status, completion, abandonReason }) => {

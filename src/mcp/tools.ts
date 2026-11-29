@@ -11,6 +11,7 @@ import {
   fileVersionHistory,
   diffSince,
   assertSingleLineField,
+  hubBranchUpgradeNotice,
   type DiffSince,
 } from "../git/repo.js";
 import { relativeToRepo } from "../store/paths.js";
@@ -60,13 +61,29 @@ function byline(member: string, agent?: string | null): string {
   return short ? `${member} via ${short}` : member;
 }
 
-export function getContext(cwd: string): Context & { syncMessage?: string } {
+/**
+ * When commitAndPush held a push back to avoid publishing the user's own
+ * unpushed commits, the record exists only locally. Tools surface that as
+ * `pushNotice` so the agent can tell the user instead of assuming
+ * teammates can see it.
+ */
+function pushNotice(result: { held?: boolean; message?: string }): { pushNotice?: string } {
+  return result.held && result.message ? { pushNotice: result.message } : {};
+}
+
+function upgradeNotice(root: string): { upgradeNotice?: string } {
+  const notice = hubBranchUpgradeNotice(root);
+  return notice ? { upgradeNotice: notice } : {};
+}
+
+export function getContext(cwd: string): Context & { syncMessage?: string; upgradeNotice?: string } {
   const root = repoRoot(cwd);
   const sync = syncBeforeRead(root);
   return {
     tasks: listTasks(root),
     recentActivity: listActivity(root),
     syncMessage: sync.message,
+    ...upgradeNotice(root),
   };
 }
 
@@ -79,6 +96,7 @@ export function declareTask(
   recentActivityNearby: { author: string; when: string; subject: string }[];
   unknownDependencies?: string[];
   syncMessage?: string;
+  pushNotice?: string;
 } {
   const root = repoRoot(cwd);
   const sync = syncBeforeRead(root);
@@ -122,7 +140,7 @@ export function declareTask(
     updatedAt: now(),
   };
   const path = writeTask(root, task);
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: declare task "${task.title}" (${byline(member, input.agent)})`);
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: declare task "${task.title}" (${byline(member, input.agent)})`);
 
   return {
     task,
@@ -130,6 +148,7 @@ export function declareTask(
     recentActivityNearby,
     ...(unknownDependencies.length > 0 ? { unknownDependencies } : {}),
     syncMessage: sync.message,
+    ...pushNotice(push),
   };
 }
 
@@ -154,6 +173,7 @@ export function claimTask(
 ): Task & {
   recentActivityNearby: { author: string; when: string; subject: string }[];
   blockedBy?: BlockedBy[];
+  pushNotice?: string;
 } {
   const root = repoRoot(cwd);
   syncBeforeRead(root);
@@ -161,6 +181,9 @@ export function claimTask(
 
   const existing = getTask(root, input.taskId);
   if (!existing) throw new HubConflict(`No task ${input.taskId} in .hub/tasks/.`);
+  if (existing.status === "done") {
+    throw new HubConflict(`Task "${existing.title}" is already done and can't be reclaimed. Declare a follow-up task with declare_task instead.`);
+  }
   if (existing.owner && existing.owner !== member && ACTIVE_STATUSES.includes(existing.status)) {
     throw new HubConflict(`Task "${existing.title}" is already claimed by ${existing.owner}.`);
   }
@@ -189,7 +212,7 @@ export function claimTask(
   };
   const path = writeTask(root, updated);
 
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} claims "${updated.title}"`, () => {
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} claims "${updated.title}"`, () => {
     // Push was rejected - a teammate pushed first. Re-check before retrying:
     // if THEY claimed this exact task in the meantime, surface a real
     // conflict instead of silently overwriting their claim.
@@ -203,7 +226,72 @@ export function claimTask(
     ...updated,
     recentActivityNearby,
     ...(blockedBy.length > 0 ? { blockedBy } : {}),
+    ...pushNotice(push),
   };
+}
+
+/**
+ * Who may move a task where. These rules were documented in the README and
+ * tool descriptions but never enforced, so any member could close anyone's
+ * task with an empty report. Identity is self-reported (memberName or git
+ * user.name), so this guards against agents' mistakes, not a malicious
+ * teammate - git remote access stays the only access control.
+ *
+ *   from \ to          claimed / in_progress   done                 abandoned        todo
+ *   todo               use claim_task          claim first          anyone + reason  -
+ *   claimed            owner                   owner + completion   owner + reason   no (abandon instead)
+ *   in_progress        owner                   owner + completion   owner + reason   no (abandon instead)
+ *   done               -                       owner (amend report) -                -
+ *   abandoned          use claim_task          claim first          -                -
+ *
+ * "done" needs completion.whatWasBuilt plus at least one filesChanged, or an
+ * explicit noFileChanges: true for docs/research work that changed no files.
+ */
+function assertTransition(
+  existing: Task,
+  member: string,
+  to: TaskStatus,
+  completion: { whatWasBuilt?: string; filesChanged?: FileChange[]; noFileChanges?: boolean } | undefined,
+  abandonReason: string | undefined
+): void {
+  const from = existing.status;
+  const title = existing.title;
+
+  if (from === "done") {
+    if (to === "done" && existing.owner === member) {
+      // fall through: the owner may resubmit a corrected completion report
+    } else {
+      throw new HubConflict(`Task "${title}" is done; a finished task can't change status. Declare a follow-up task with declare_task instead.`);
+    }
+  } else if (from === "todo" || from === "abandoned") {
+    if (from === "todo" && to === "abandoned") {
+      // anyone may drop an unclaimed task, with a reason (checked below)
+    } else if (to === "claimed" || to === "in_progress") {
+      throw new HubConflict(`Task "${title}" is ${from}; use claim_task to take it, which also records where the work starts.`);
+    } else {
+      throw new HubConflict(`Task "${title}" is ${from}; claim it with claim_task before moving it to ${to}.`);
+    }
+  } else {
+    // claimed or in_progress
+    if (existing.owner !== member) {
+      throw new HubConflict(`Task "${title}" is owned by ${existing.owner}; only the owner can change its status. Coordinate with them, or declare a separate task.`);
+    }
+    if (to === "todo") {
+      throw new HubConflict(`To release "${title}", set status "abandoned" with an abandonReason; that makes it claimable again and records why.`);
+    }
+  }
+
+  if (to === "done") {
+    if (!completion || !completion.whatWasBuilt?.trim()) {
+      throw new HubConflict(`Marking "${title}" done needs a completion with whatWasBuilt. Call get_diff_for_task first and build the report from the real diff.`);
+    }
+    if (!(completion.filesChanged?.length ?? 0) && completion.noFileChanges !== true) {
+      throw new HubConflict(`Marking "${title}" done needs completion.filesChanged from get_diff_for_task. If the work genuinely changed no files (research, docs elsewhere), set completion.noFileChanges: true.`);
+    }
+  }
+  if (to === "abandoned" && !abandonReason?.trim()) {
+    throw new HubConflict(`Abandoning "${title}" needs an abandonReason, so teammates know why it stopped and don't walk the same dead end.`);
+  }
 }
 
 export function updateTaskStatus(
@@ -213,10 +301,17 @@ export function updateTaskStatus(
     agent?: string | null;
     taskId: string;
     status: TaskStatus;
-    completion?: { whatWasBuilt: string; decisions?: Decision[]; filesChanged?: FileChange[]; knownLimitations?: string; nextSteps?: string };
+    completion?: {
+      whatWasBuilt: string;
+      decisions?: Decision[];
+      filesChanged?: FileChange[];
+      noFileChanges?: boolean;
+      knownLimitations?: string;
+      nextSteps?: string;
+    };
     abandonReason?: string;
   }
-): Task & { uncommittedFileWarnings?: string[] } {
+): Task & { uncommittedFileWarnings?: string[]; pushNotice?: string } {
   const root = repoRoot(cwd);
   syncBeforeRead(root);
   const member = actor(root, input.memberName);
@@ -224,11 +319,14 @@ export function updateTaskStatus(
   const existing = getTask(root, input.taskId);
   if (!existing) throw new HubConflict(`No task ${input.taskId} in .hub/tasks/.`);
 
+  assertTransition(existing, member, input.status, input.completion, input.abandonReason);
+
   const completion: TaskCompletion | null = input.completion
     ? {
         whatWasBuilt: input.completion.whatWasBuilt,
         decisions: input.completion.decisions ?? [],
         filesChanged: input.completion.filesChanged ?? [],
+        ...(input.completion.noFileChanges ? { noFileChanges: true } : {}),
         knownLimitations: input.completion.knownLimitations,
         nextSteps: input.completion.nextSteps,
       }
@@ -237,13 +335,15 @@ export function updateTaskStatus(
   const updated: Task = {
     ...existing,
     status: input.status,
+    // Abandoning releases the task so anyone can claim it again.
+    owner: input.status === "abandoned" ? null : existing.owner,
     agent: input.agent ?? existing.agent,
     completion,
     abandonReason: input.abandonReason ?? existing.abandonReason,
     updatedAt: now(),
   };
   const path = writeTask(root, updated);
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} sets "${updated.title}" -> ${input.status}`);
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} sets "${updated.title}" -> ${input.status}`);
 
   // Catches the "marked done, but the real code never left this laptop"
   // pattern (observed twice) at the moment it happens, not weeks later when
@@ -260,13 +360,13 @@ export function updateTaskStatus(
     }
   }
 
-  return uncommittedFileWarnings ? { ...updated, uncommittedFileWarnings } : updated;
+  return { ...updated, ...(uncommittedFileWarnings ? { uncommittedFileWarnings } : {}), ...pushNotice(push) };
 }
 
 export function logActivity(
   cwd: string,
   input: { memberName?: string; agent?: string | null; kind: string; detail: string; files?: string[] }
-): ActivityEvent {
+): ActivityEvent & { pushNotice?: string } {
   const root = repoRoot(cwd);
   // Sync BEFORE committing, not just on retry-after-rejection: otherwise a
   // clone that's behind by several commits builds its new commit on a
@@ -290,14 +390,14 @@ export function logActivity(
     createdAt: now(),
   };
   const path = writeActivity(root, event);
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} activity - ${input.kind}`);
-  return event;
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} activity - ${input.kind}`);
+  return { ...event, ...pushNotice(push) };
 }
 
 export function recordFileNote(
   cwd: string,
   input: { memberName?: string; agent?: string | null; filePath: string; summary: string; reasoning?: string }
-): FileNote {
+): FileNote & { pushNotice?: string } {
   const root = repoRoot(cwd);
   // Same reasoning as logActivity: sync before committing, not just on
   // retry. Also matters here specifically because the anchor pins to
@@ -319,8 +419,8 @@ export function recordFileNote(
     createdAt: now(),
   };
   const path = writeFileNote(root, note);
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} note on ${input.filePath}`);
-  return note;
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: ${byline(member, input.agent)} note on ${input.filePath}`);
+  return { ...note, ...pushNotice(push) };
 }
 
 function withAnchorStatus(root: string, notes: FileNote[]): (FileNote & { anchorStatus: AnchorStatus })[] {
@@ -429,13 +529,13 @@ export function getPlan(cwd: string): { requirements: string; design: string; sy
   return { requirements: readPlanDoc(root, "requirements"), design: readPlanDoc(root, "design"), syncMessage: sync.message };
 }
 
-export function updatePlan(cwd: string, input: { memberName?: string; doc: PlanDoc; content: string }): { path: string } {
+export function updatePlan(cwd: string, input: { memberName?: string; doc: PlanDoc; content: string }): { path: string; pushNotice?: string } {
   const root = repoRoot(cwd);
   syncBeforeRead(root);
   const member = actor(root, input.memberName);
   const path = writePlanDoc(root, input.doc, input.content);
-  commitAndPush(root, [relativeToRepo(root, path)], `hub: ${member} updates ${input.doc}.md`);
-  return { path: planFilePath(root, input.doc) };
+  const push = commitAndPush(root, [relativeToRepo(root, path)], `hub: ${member} updates ${input.doc}.md`);
+  return { path: planFilePath(root, input.doc), ...pushNotice(push) };
 }
 
 /**
@@ -448,7 +548,7 @@ export function updatePlan(cwd: string, input: { memberName?: string; doc: PlanD
  * of which harness/model it is or which tools it would have thought to call
  * on its own.
  */
-export function getHandoffBrief(cwd: string, opts: { scope?: string[]; doneLimit?: number } = {}): HandoffBrief & { syncMessage?: string } {
+export function getHandoffBrief(cwd: string, opts: { scope?: string[]; doneLimit?: number } = {}): HandoffBrief & { syncMessage?: string; upgradeNotice?: string } {
   const root = repoRoot(cwd);
   const sync = syncBeforeRead(root);
 
@@ -486,6 +586,7 @@ export function getHandoffBrief(cwd: string, opts: { scope?: string[]; doneLimit
     recentActivity: listActivity(root),
     fileHistory,
     syncMessage: sync.message,
+    ...upgradeNotice(root),
   };
 }
 
