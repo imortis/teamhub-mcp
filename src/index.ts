@@ -55,7 +55,7 @@ function flags(name: string): string[] {
 const HELP = `teamhub ${packageVersion()} - shared context for teams where everyone uses their own AI coding agent
 
 Setup
-  teamhub init [--force] [--agents claude,antigravity,cursor,opencode|all]
+  teamhub init [--force] [--agents claude,antigravity,cursor,opencode,codex|all]
   teamhub doctor [--json]                  check the setup end to end, with fixes
 
 For people (no agent needed)
@@ -222,7 +222,10 @@ try {
     const taskId = args[1];
     if (!taskId || taskId.startsWith("--")) throw new Error("Usage: teamhub pr-comment <taskId> [--pr <number>] [--dry-run]");
     const r = await prComment(startDir(), { taskId, pr: flag("--pr") ? Number(flag("--pr")) : undefined, dryRun: args.includes("--dry-run") });
-    if (args.includes("--dry-run")) process.stdout.write(r.body);
+    if (args.includes("--dry-run")) {
+      console.log(r.pr ? `Would post on PR #${r.pr}:\n` : `Would post on: no PR found (${r.prLookupError}). Pass --pr <number>.\n`);
+      process.stdout.write(r.body);
+    }
     else console.log(`Posted the completion of ${taskId} on PR #${r.pr}: ${r.url}`);
     process.exit(0);
   }

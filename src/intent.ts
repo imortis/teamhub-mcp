@@ -5,6 +5,11 @@
 
 import type { AnchorStatus, Task } from "./types.js";
 
+/** Same text for every reader: this markdown is shared (PR comments, CLI output pasted into chats). */
+export function utcStamp(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+}
+
 export interface DecisionHit {
   kind: "decision";
   taskId: string;
@@ -140,13 +145,13 @@ export function changelogTasks(tasks: Task[], cutoffMs: number): Task[] {
 }
 
 export function changelogMarkdown(tasks: Task[], cutoffMs: number): string {
-  const since = new Date(cutoffMs).toLocaleString();
+  const since = utcStamp(cutoffMs);
   if (tasks.length === 0) return `No completed tasks since ${since}.\n`;
   const out: string[] = [`# Changelog since ${since}`, ""];
   for (const t of tasks) {
     const who = [t.owner, t.agent ? `via ${t.agent.split(" ")[0]}` : null].filter(Boolean).join(" ");
     out.push(`## ${t.title}`);
-    out.push(`_${new Date(t.updatedAt).toLocaleString()}${who ? ` - ${who}` : ""} - task ${t.id}_`, "");
+    out.push(`_${utcStamp(t.updatedAt)}${who ? ` - ${who}` : ""} - task ${t.id}_`, "");
     if (t.completion?.whatWasBuilt) out.push(t.completion.whatWasBuilt, "");
     const decisions = t.completion?.decisions ?? [];
     if (decisions.length) {
@@ -159,7 +164,7 @@ export function changelogMarkdown(tasks: Task[], cutoffMs: number): string {
     const files = t.completion?.filesChanged ?? [];
     if (files.length) {
       out.push("**Files**");
-      for (const f of files) out.push(`- \`${f.path}\` - ${f.purpose}`);
+      for (const f of files) out.push(`- \`${f.path}\`${f.purpose?.trim() ? ` - ${f.purpose.trim()}` : ""}`);
       out.push("");
     }
     if (t.completion?.knownLimitations) out.push(`**Known limitations:** ${t.completion.knownLimitations}`, "");

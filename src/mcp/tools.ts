@@ -1061,13 +1061,23 @@ export async function prComment(
   cwd: string,
   input: { taskId: string; pr?: number; dryRun?: boolean },
   deps: { fetcher?: Fetcher; gh?: GhRunner; env?: NodeJS.ProcessEnv } = {}
-): Promise<{ pr: number | null; body: string; url?: string }> {
+): Promise<{ pr: number | null; body: string; url?: string; prLookupError?: string }> {
   const h = openHub(cwd);
   const task = getTask(h.hub, input.taskId);
   if (!task) throw new HubConflict(`No task ${input.taskId} on the hub branch.`);
   if (task.status !== "done" || !task.completion) throw new HubConflict(`Task "${task.title}" has no completion yet; finish it with update_task_status (status "done") first.`);
   const body = completionComment(task);
-  if (input.dryRun) return { pr: input.pr ?? null, body };
+  if (input.dryRun) {
+    // Find the PR it would go to (read-only), but a dry run must still work
+    // offline or without credentials.
+    if (input.pr) return { pr: input.pr, body };
+    try {
+      const found = await githubFor(h, deps).openPrForBranch(currentBranch(h.code));
+      return found ? { pr: found, body } : { pr: null, body, prLookupError: `no open pull request for branch "${currentBranch(h.code)}"` };
+    } catch (e) {
+      return { pr: null, body, prLookupError: (e as Error).message };
+    }
+  }
   const client = githubFor(h, deps);
   const pr = input.pr ?? (await client.openPrForBranch(currentBranch(h.code)));
   if (!pr) throw new Error(`No open pull request for branch "${currentBranch(h.code)}". Open one, or pass --pr <number>.`);

@@ -1916,8 +1916,13 @@ async function testIntentAndReach() {
       const t = hub.declareTask(work, { title: "PR task", scope: [] }).task;
       hub.claimTask(work, { taskId: t.id });
       hub.updateTaskStatus(work, { taskId: t.id, status: "done", completion: { whatWasBuilt: "the thing", decisions: [{ decision: "Use X", why: "fast" }], noFileChanges: true } });
+      gh.calls.length = 0;
       const dry = await hub.prComment(work, { taskId: t.id, dryRun: true }, deps);
-      check("pr-comment: --dry-run renders decisions without calling GitHub", /Use X - fast/.test(dry.body) && /the thing/.test(dry.body));
+      check("pr-comment: --dry-run renders decisions and posts nothing", /Use X - fast/.test(dry.body) && /the thing/.test(dry.body) && !gh.calls.some((c) => c.method === "POST"));
+      check("pr-comment: --dry-run names the PR it would post on", dry.pr === 42, JSON.stringify(dry.pr));
+      check("pr-comment: dates are UTC, not this machine's locale", /_\d{4}-\d\d-\d\d \d\d:\d\d UTC /.test(dry.body), dry.body.slice(0, 200));
+      const offlineDry = await hub.prComment(work, { taskId: t.id, dryRun: true }, { fetcher: async () => { throw new Error("getaddrinfo ENOTFOUND api.github.com"); }, gh: deps.gh });
+      check("pr-comment: --dry-run still renders offline, with the reason", offlineDry.pr === null && /ENOTFOUND/.test(offlineDry.prLookupError ?? "") && /Use X/.test(offlineDry.body), JSON.stringify(offlineDry).slice(0, 300));
       gh.calls.length = 0;
       const posted = await hub.prComment(work, { taskId: t.id }, deps);
       const post = gh.calls.find((c) => c.method === "POST");

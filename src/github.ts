@@ -20,7 +20,7 @@ export function parseGithubRemote(url: string | null): GithubRepo | null {
 export type GhRunner = () => { ok: boolean; token: string };
 
 const defaultGh: GhRunner = () => {
-  const r = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], { encoding: "utf8", timeout: 10_000, shell: process.platform === "win32" });
+  const r = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
   return { ok: r.status === 0 && !!r.stdout?.trim(), token: (r.stdout ?? "").trim() };
 };
 
