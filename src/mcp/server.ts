@@ -470,7 +470,7 @@ export function buildMcpServer(): McpServer {
     async ({ scope, doneLimit }) => {
       try {
         const dir = await cwd();
-        const brief = hub.getHandoffBrief(dir, { scope, doneLimit });
+        const brief = hub.getHandoffBrief(dir, { scope, doneLimit, incoming: "brief" });
         return json({ activeRepo: activeRepo(dir), ...brief }, guide.afterHandoffBrief(brief));
       } catch (err) {
         return errorResult(err);
@@ -512,7 +512,7 @@ function registerPrompts(
       try {
         const dir = await cwd();
         const repo = activeRepo(dir);
-        const brief = hub.getHandoffBrief(dir, {});
+        const brief = hub.getHandoffBrief(dir, { incoming: "brief" });
         return text(
           [
             `You are working in ${repo.remoteUrl ?? repo.localPath}, a repo shared with teammates who each use their own AI coding agent.`,

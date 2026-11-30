@@ -387,6 +387,12 @@ export function getMemberName(repoRoot: string): string {
   return userInfo().username;
 }
 
+/** One git config value, or undefined when unset. */
+export function gitConfig(repoRoot: string, key: string): string | undefined {
+  const r = git(repoRoot, ["config", key]);
+  return r.ok && r.stdout ? r.stdout : undefined;
+}
+
 export function hasRemote(repoRoot: string): boolean {
   return git(repoRoot, ["remote"]).stdout.split("\n").includes("origin");
 }
@@ -460,6 +466,11 @@ export function assertSingleLineField(fieldName: string, value: string): string 
 /* ------------------------------------------------------------------ *
  * Hub worktree                                                         *
  * ------------------------------------------------------------------ */
+
+/** A path in one canonical form (real path; lowercase on Windows), for keys and comparisons. */
+export function canonicalPath(p: string): string {
+  return canonical(p);
+}
 
 function canonical(p: string): string {
   let real: string;

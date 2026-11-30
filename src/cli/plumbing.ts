@@ -34,7 +34,7 @@ export const plumbingCommands: Record<string, Command> = {
         /* no GitHub access: the brief is still useful */
       }
     }
-    const brief = getHandoffBrief(dir);
+    const brief = getHandoffBrief(dir, { incoming: "brief" });
     const root = findRepoRoot(dir);
     console.log(JSON.stringify({ activeRepo: { localPath: root, remoteUrl: getRemoteUrl(root) }, ...brief }, null, 2));
   },

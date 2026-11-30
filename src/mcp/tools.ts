@@ -19,6 +19,8 @@ import {
   readHubFilesFromRef,
   recentCommitters,
   refreshCodeRefs,
+  allBranchRefspecs,
+  gitConfig,
   hubSync,
   ownChangedFiles,
   trackedFiles,
@@ -26,7 +28,7 @@ import {
   type DiffSince,
 } from "../git/repo.js";
 import { relativeToRepo, sanitizeRelativePath } from "../store/paths.js";
-import { ACTIVE_STATUSES, getTask, listTasks, overlappingScope, taskFilePath, writeTask } from "../store/tasks.js";
+import { ACTIVE_STATUSES, getTask, listTasks, normalizeTask, overlappingScope, taskFilePath, writeTask } from "../store/tasks.js";
 import { listActivity, writeActivity } from "../store/activity.js";
 import { listAllFileNotes, listFileNotes, normalizeNote, writeFileNote } from "../store/notes.js";
 import { readPlanDoc, writePlanDoc, planFilePath, type PlanDoc } from "../store/plan.js";
@@ -34,7 +36,8 @@ import { takeCorruptReport } from "../store/read.js";
 import { writeBoard } from "../store/board.js";
 import { importLinkedTasks, type ImportLink } from "../imports.js";
 import { matchesGlob, normalizePath } from "../scope.js";
-import { loadHotspots, classifyOverlap } from "../hotspots.js";
+import { loadHotspots, classifyOverlap, type Hotspot } from "../hotspots.js";
+import { incoming, recordClaim, activeOverlapsFor, type ActiveOverlap, type IncomingEvent, type Reader } from "../incoming.js";
 import { why, type WhyResult } from "../why.js";
 import { GithubClient, parseGithubRemote, pathsFromBody, resolveGithubAuth, trustedAuthor, type Fetcher, type GhRunner } from "../github.js";
 import { changelogMarkdown as completionMarkdown } from "../intent.js";
@@ -83,13 +86,13 @@ const legacyNotices = new Map<string, string>();
  * merge), attach or create the hub worktree, sync it, and import 1.x
  * `.hub/` data from the current code branch once per process.
  */
-function openHub(cwd: string, opts: { sync?: boolean } = {}): Hub {
+function openHub(cwd: string, opts: { sync?: boolean; broadFetch?: boolean } = {}): Hub {
   takeCorruptReport();
   const code = findRepoRoot(cwd);
   const messages: string[] = [];
   const sync = opts.sync !== false;
   if (sync) {
-    const r = refreshCodeRefs(code);
+    const r = opts.broadFetch ? refreshCodeRefs(code, 20_000, allBranchRefspecs()) : refreshCodeRefs(code);
     if (r.message) messages.push(r.message);
   }
   const wt = ensureHubWorktree(code, { allowCreate: true });
@@ -363,6 +366,7 @@ export function claimTask(
   });
 
   const { updated, takenOverFrom } = w.result;
+  recordClaim(h.code, updated.id, true);
   const recentActivityNearby = recentCommitters(h.code, { paths: updated.scope, windowSeconds: 600, excludeAuthor: member });
   const blockedBy = resolveBlockedBy(h.hub, updated);
   return {
@@ -495,6 +499,7 @@ export function updateTaskStatus(
     return { paths: [relativeToRepo(h.hub, path), ...board(h)], message: `hub: ${byline(member, input.agent)} sets "${updated.title}" -> ${input.status}`, result: updated };
   });
   const updated = w.result;
+  if (updated.status === "done" || updated.status === "abandoned") recordClaim(h.code, updated.id, false);
 
   // Catches "marked done, but the real code never left this laptop".
   let uncommittedFileWarnings: string[] | undefined;
@@ -689,7 +694,13 @@ export function checkFileForHook(
   cwd: string,
   filePath: string,
   memberName?: string
-): { notes: (FileNote & { anchorStatus: AnchorStatus })[]; recentCommitters: { author: string; when: string; subject: string }[]; syncMessage?: string } {
+): {
+  notes: (FileNote & { anchorStatus: AnchorStatus })[];
+  recentCommitters: { author: string; when: string; subject: string }[];
+  activeOverlaps: ActiveOverlap[];
+  display: string | null;
+  syncMessage?: string;
+} {
   const code = findRepoRoot(cwd);
   const member = actor(code, memberName);
   const safe = sanitizeRelativePath(filePath).split("\\").join("/");
@@ -706,9 +717,44 @@ export function checkFileForHook(
     .filter((n): n is FileNote => n !== null)
     .sort((a, b) => a.createdAt - b.createdAt);
   const failures = consecutiveFetchFailures(code);
+  const withStatus = withAnchorStatus(anchorChecker(code), notes);
+  const myEmail = gitConfig(code, "user.email");
+  const committers: { author: string; when: string; subject: string }[] = recentCommitters(code, {
+    paths: [filePath],
+    windowSeconds: 900,
+    excludeAuthor: member,
+    ...(myEmail ? { excludeEmails: [myEmail] } : {}),
+  });
+  // Edit-time overlap with teammates' (or my other worktrees') active
+  // tasks. Tasks come from the hub ref in one batch read (D16).
+  const hubTasks = readHubFilesFromRef(code, ".hub/tasks/").map((f) => {
+    try {
+      return normalizeTask(JSON.parse(f.content));
+    } catch {
+      return null;
+    }
+  }).filter((t): t is Task => t !== null);
+  const hot = loadHotspots(code, hubTasks);
+  const { overlaps } = activeOverlapsFor(code, filePath, member, hot, hubTasks);
+  // Hook copies from 2.2 only print when recentCommitters is non-empty, so
+  // the overlap also rides there as a clearly labelled notice (D35).
+  for (const o of overlaps) {
+    committers.push({
+      author: "teamhub",
+      when: new Date().toISOString(),
+      subject: `teamhub notice (not a commit): active task ${o.taskId} "${o.title}" by ${o.owner ?? "someone"} covers this file${o.hotspot ? " (a shared hotspot: keep your edit small and push soon)" : ""}`,
+    });
+  }
+  const stale = withStatus.some((n) => n.anchorStatus === "changed");
+  const lines: string[] = [];
+  for (const o of overlaps) lines.push(`- ${o.owner ?? "someone"} is working on "${o.title}" (${o.taskId}, ${o.status}), which covers this file${o.hotspot ? ". It's a shared hotspot: keep your edit small and append-only, and push soon" : ". Coordinate before changing it"}.`);
+  for (const c of committers.filter((x) => x.author !== "teamhub")) lines.push(`- ${c.author} committed to this file at ${c.when}: ${c.subject}`);
+  if (stale) lines.push("- A note about this file is stale (the code changed since it was written): read the notes below before editing.");
   return {
-    notes: withAnchorStatus(anchorChecker(code), notes),
-    recentCommitters: recentCommitters(code, { paths: [filePath], windowSeconds: 900, excludeAuthor: member }),
+    notes: withStatus,
+    recentCommitters: committers,
+    activeOverlaps: overlaps,
+    display: lines.length ? lines.join("\n") : null,
     ...(failures > 0 ? { syncMessage: `${failures} background fetch(es) failed in a row - this check may be stale.` } : {}),
   };
 }
@@ -751,11 +797,32 @@ export function updatePlan(cwd: string, input: { memberName?: string; doc: PlanD
  */
 export function getHandoffBrief(
   cwd: string,
-  opts: { scope?: string[]; doneLimit?: number } = {}
-): HandoffBrief & { syncMessage?: string; legacyNotice?: string } {
-  const h = openHub(cwd);
+  opts: { scope?: string[]; doneLimit?: number; incoming?: Reader } = {}
+): HandoffBrief & {
+  syncMessage?: string;
+  legacyNotice?: string;
+  incoming?: IncomingEvent[];
+  incomingTruncated?: boolean;
+  incomingNote?: string;
+  hotspots?: Hotspot[];
+} {
+  const h = openHub(cwd, { broadFetch: !!opts.incoming });
 
   const allTasks = listTasks(h.hub);
+  const hot = loadHotspots(h.code, allTasks);
+  // What teammates did since this reader last looked (F2). Only the brief
+  // and watch advance their cursor; the status command doesn't ask.
+  const inc = opts.incoming
+    ? incoming(h.code, {
+        reader: opts.incoming,
+        member: actor(h.code),
+        myEmail: gitConfig(h.code, "user.email"),
+        advance: true,
+        tasks: allTasks,
+        hot,
+        tracked: () => trackedFiles(h.code),
+      })
+    : null;
   const inScope = (t: Task) => !opts.scope || opts.scope.length === 0 || overlappingScope(t.scope, opts.scope).length > 0;
 
   const activeTasks = allTasks
@@ -805,6 +872,8 @@ export function getHandoffBrief(
     recentlyAbandoned,
     recentActivity: listActivity(h.hub),
     fileHistory,
+    ...(inc ? { incoming: inc.events, ...(inc.truncated ? { incomingTruncated: true } : {}), ...(inc.note ? { incomingNote: inc.note } : {}) } : {}),
+    ...(hot.list.length ? { hotspots: hot.list } : {}),
     ...status(h),
   };
 }

@@ -151,6 +151,162 @@ export async function testWave1(t) {
     }
   }
 
+  // F2 incoming: task events, commit events, cursors, identity.
+  {
+    const inc = await import("../dist/incoming.js");
+    const { base, work } = makeRepo();
+    const brief = (dir) => hub.getHandoffBrief(dir, { incoming: "brief" });
+    try {
+      const bob = cloneAs(base, "bob", "Bob");
+      const mine = hub.declareTask(work, { title: "auth rework", scope: ["src/auth/**"] }).task;
+      hub.claimTask(work, { taskId: mine.id });
+      let b = brief(work);
+      check("incoming: the first brief starts from now (no history flood)", Array.isArray(b.incoming) && b.incoming.length === 0, JSON.stringify(b.incoming));
+
+      const theirs = hub.declareTask(bob, { title: "login fix", scope: ["src/auth/login.ts"] }).task;
+      hub.claimTask(bob, { taskId: theirs.id });
+      const far = hub.declareTask(bob, { title: "billing", scope: ["src/billing/**"] }).task;
+      hub.claimTask(bob, { taskId: far.id });
+      // The watch reader has its own cursor (D13): consuming it first must not starve the brief.
+      const tasksNow = () => hub.getContext(work).tasks;
+      const hs = await import("../dist/hotspots.js");
+      inc.incoming(work, { reader: "watch", member: "Test Person", advance: true, tasks: tasksNow(), hot: hs.loadHotspots(work, tasksNow()), tracked: () => [] });
+      inc.incoming(work, { reader: "watch", member: "Test Person", advance: true, tasks: tasksNow(), hot: hs.loadHotspots(work, tasksNow()), tracked: () => [] });
+      b = brief(work);
+      const claimed = (b.incoming ?? []).find((e) => e.kind === "claimed" && e.taskId === theirs.id);
+      check("incoming: a teammate's overlapping claim shows in the brief", !!claimed && claimed.member === "Bob", JSON.stringify(b.incoming));
+      check("incoming: a running watch doesn't consume the brief's events (separate cursors)", !!claimed);
+      check("incoming: unrelated work (other scope) is not reported", !(b.incoming ?? []).some((e) => e.taskId === far.id));
+      b = brief(work);
+      check("incoming: the next brief is empty (cursor advanced)", (b.incoming ?? []).length === 0, JSON.stringify(b.incoming));
+
+      // A 2.2-style write (plain hubWrite, no claims registry) still produces events (D12).
+      const v22 = hub.declareTask(bob, { title: "session store", scope: ["src/auth/session.ts"] }).task;
+      const bobRepo = repo.hubWorktreePath(bob);
+      repo.hubWrite(bob, bobRepo, () => {
+        const p = join(bobRepo, ".hub", "tasks", `${v22.id}.json`);
+        writeFileSync(p, JSON.stringify({ ...v22, owner: "Bob", status: "claimed", updatedAt: Date.now() }, null, 2) + "\n");
+        return { paths: [`.hub/tasks/${v22.id}.json`], message: "hub: 2.2-style claim (test)", result: null };
+      });
+      b = brief(work);
+      check("incoming: a record written like a 2.2 client still reports the claim", (b.incoming ?? []).some((e) => e.kind === "claimed" && e.taskId === v22.id), JSON.stringify(b.incoming));
+
+      // Commit events: a teammate's feature-branch push, before merge (D33).
+      git(bob, ["checkout", "-q", "-b", "feature/login"]);
+      mkdirSync(join(bob, "src", "auth"), { recursive: true });
+      writeFileSync(join(bob, "src", "auth", "login.ts"), "export const login = 1;\n");
+      git(bob, ["add", "-A"]);
+      git(bob, ["commit", "-q", "-m", "bob: login"]);
+      git(bob, ["push", "-q", "origin", "feature/login"]);
+      b = brief(work);
+      const commitEv = (b.incoming ?? []).find((e) => e.kind === "commit" && e.subject === "bob: login");
+      check("incoming: a teammate's push to an unmerged branch shows (broad fetch)", !!commitEv && commitEv.files?.includes("src/auth/login.ts") && commitEv.ref === "origin/feature/login", JSON.stringify(b.incoming));
+
+      // Late push: authored before the cursor moved, pushed after (D23).
+      writeFileSync(join(bob, "src", "auth", "login.ts"), "export const login = 2;\n");
+      git(bob, ["commit", "-q", "-am", "bob: late"]);
+      brief(work); // cursor advances while the commit is still local to bob
+      git(bob, ["push", "-q", "origin", "feature/login"]);
+      b = brief(work);
+      check("incoming: a commit authored earlier but pushed later is still reported", (b.incoming ?? []).some((e) => e.subject === "bob: late"), JSON.stringify(b.incoming));
+
+      // A newly seen branch reports at most 20 commits + "+N more".
+      git(bob, ["checkout", "-q", "-b", "feature/many", "main"]);
+      mkdirSync(join(bob, "src", "auth"), { recursive: true });
+      for (let i = 0; i < 25; i++) {
+        writeFileSync(join(bob, "src", "auth", "many.ts"), `export const n = ${i};\n`);
+        git(bob, ["add", "-A"]);
+        git(bob, ["commit", "-q", "-m", `bob: many ${i}`]);
+      }
+      git(bob, ["push", "-q", "origin", "feature/many"]);
+      b = brief(work);
+      const many = (b.incoming ?? []).filter((e) => e.ref === "origin/feature/many");
+      check("incoming: a new branch is capped at 20 commits with +N more", many.length === 20 && many.some((e) => e.more === 5), `${many.length} ${JSON.stringify(many.map((e) => e.more).filter(Boolean))}`);
+
+      // A rewritten hub (cursor object gone) resets with a note, no crash.
+      const cur = join(repo.gitCommonDir(work), (await import("node:fs")).readdirSync(repo.gitCommonDir(work)).find((f) => f.startsWith("teamhub-seen-brief-")));
+      const fs = await import("node:fs");
+      const c = JSON.parse(fs.readFileSync(cur, "utf8"));
+      fs.writeFileSync(cur, JSON.stringify({ ...c, hub: "0123456789abcdef0123456789abcdef01234567" }));
+      hub.declareTask(bob, { title: "after rewrite", scope: ["src/auth/x.ts"] });
+      b = brief(work);
+      check("incoming: a cursor whose commit no longer exists resets with a note", /incoming reset/.test(b.incomingNote ?? ""), JSON.stringify({ note: b.incomingNote, n: b.incoming?.length }));
+
+      // HUB_INCOMING=off silences incoming.
+      process.env.HUB_INCOMING = "off";
+      hub.declareTask(bob, { title: "silenced", scope: ["src/auth/y.ts"] });
+      b = brief(work);
+      delete process.env.HUB_INCOMING;
+      check("incoming: HUB_INCOMING=off returns no events", (b.incoming ?? []).length === 0);
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Edit-time overlap (activeOverlaps) and identity by worktree (D20, D29, D35).
+  {
+    const { base, work } = makeRepo();
+    try {
+      const bob = cloneAs(base, "bob", "Bob");
+      const theirs = hub.declareTask(bob, { title: "pay flow", scope: ["src/pay/**"] }).task;
+      hub.claimTask(bob, { taskId: theirs.id });
+      hub.getHandoffBrief(work); // pull the hub
+      let r = hub.checkFileForHook(work, "src/pay/a.ts");
+      check("hook: activeOverlaps names a teammate's claimed task covering the file", r.activeOverlaps.some((o) => o.taskId === theirs.id && o.owner === "Bob"), JSON.stringify(r.activeOverlaps));
+      check("hook: 2.2 hook copies see it as a labelled notice in recentCommitters (D35)", r.recentCommitters.some((c) => c.author === "teamhub" && /not a commit/.test(c.subject) && c.subject.includes(theirs.id)));
+      check("hook: display text explains the overlap", /Bob is working on "pay flow"/.test(r.display ?? ""), r.display);
+      r = hub.checkFileForHook(work, "src/other/b.ts");
+      check("hook: no overlap, no notice, display null", r.activeOverlaps.length === 0 && r.display === null && !r.recentCommitters.some((c) => c.author === "teamhub"));
+      process.env.HUB_INCOMING = "off";
+      r = hub.checkFileForHook(work, "src/pay/a.ts");
+      delete process.env.HUB_INCOMING;
+      check("hook: HUB_INCOMING=off silences activeOverlaps", r.activeOverlaps.length === 0);
+
+      // D29: a task I claimed before 2.3 (no worktree record) is mine everywhere.
+      const old = hub.declareTask(work, { title: "old claim", scope: ["src/old/**"] }).task;
+      hub.claimTask(work, { taskId: old.id });
+      const fs = await import("node:fs");
+      fs.writeFileSync(join(repo.gitCommonDir(work), "teamhub-claims.json"), "{}\n"); // as if claimed by 2.2
+      r = hub.checkFileForHook(work, "src/old/x.ts");
+      check("D29: my own unrecorded claim gives me no self-overlap", r.activeOverlaps.length === 0, JSON.stringify(r.activeOverlaps));
+
+      // D20: same member, two worktrees warn each other.
+      const wt = join(base, "work-wt2");
+      git(work, ["worktree", "add", "-q", "-b", "wt2", wt]);
+      const other = hub.declareTask(wt, { title: "pay refactor here", scope: ["src/pay/**"] }).task;
+      hub.claimTask(wt, { taskId: other.id });
+      r = hub.checkFileForHook(work, "src/pay/a.ts");
+      check("D20: my task claimed from another worktree counts as someone else's here", r.activeOverlaps.some((o) => o.taskId === other.id), JSON.stringify(r.activeOverlaps));
+      r = hub.checkFileForHook(wt, "src/pay/a.ts");
+      check("D20: ...but not in the worktree that claimed it", !r.activeOverlaps.some((o) => o.taskId === other.id), JSON.stringify(r.activeOverlaps));
+      check("D20: linked worktrees share one hub (the main worktree sees the claim)", hub.getContext(work).tasks.some((x) => x.id === other.id && x.status === "claimed"));
+
+      // th/<task> branch rule: my own commits on another worktree's task
+      // branch still reach this worktree (same name and email as me).
+      const here = hub.declareTask(work, { title: "pay copy", scope: ["src/pay/b.ts"] }).task;
+      hub.claimTask(work, { taskId: here.id });
+      hub.getHandoffBrief(work, { incoming: "brief" }); // start the cursor
+      git(wt, ["checkout", "-q", "-b", `th/${other.id}-pay`]);
+      mkdirSync(join(wt, "src", "pay"), { recursive: true });
+      writeFileSync(join(wt, "src", "pay", "b.ts"), "export const b = 1;\n");
+      git(wt, ["add", "-A"]);
+      git(wt, ["commit", "-q", "-m", "me: pay b from the other worktree"]);
+      git(wt, ["push", "-q", "origin", `th/${other.id}-pay`]);
+      const b2 = hub.getHandoffBrief(work, { incoming: "brief" });
+      check("th/* rule: my commit on another worktree's task branch is reported here", (b2.incoming ?? []).some((e) => e.kind === "commit" && e.subject === "me: pay b from the other worktree"), JSON.stringify(b2.incoming));
+      git(work, ["checkout", "-q", "-b", `th/${here.id}-own`]);
+      mkdirSync(join(work, "src", "pay"), { recursive: true });
+      writeFileSync(join(work, "src", "pay", "b.ts"), "export const b = 2;\n");
+      git(work, ["add", "-A"]);
+      git(work, ["commit", "-q", "-m", "me: my own task branch"]);
+      git(work, ["push", "-q", "origin", `th/${here.id}-own`]);
+      const b3 = hub.getHandoffBrief(work, { incoming: "brief" });
+      check("th/* rule: my commit on this worktree's own task branch is not reported", !(b3.incoming ?? []).some((e) => e.subject === "me: my own task branch"), JSON.stringify(b3.incoming));
+    } finally {
+      cleanup(base);
+    }
+  }
+
   // recentCommitters: new fields, email exclusion, files; broad fetch.
   {
     const { base, work } = makeRepo();
