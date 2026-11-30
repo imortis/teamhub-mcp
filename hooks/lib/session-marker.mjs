@@ -1,4 +1,4 @@
-// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
+// teamhub-hook-version: 2.4.0 (teamhub doctor compares this with the installed package)
 // Companion to src/mcp/session-marker.ts - MUST compute the same path given
 // the same repoRoot, since one side writes it (the MCP server, on every
 // tool call) and the other reads it (this hook). Kept as a duplicate,

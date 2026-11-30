@@ -321,7 +321,7 @@ function resolveBlockedBy(hub: string, task: Task): BlockedBy[] {
 
 export function claimTask(
   cwd: string,
-  input: { memberName?: string; agent?: string | null; taskId: string }
+  input: { memberName?: string; agent?: string | null; taskId: string; /** teamhub start: the new worktree's base, not this checkout's HEAD. */ baseCommit?: string }
 ): Task & {
   recentActivityNearby: { author: string; when: string; subject: string }[];
   blockedBy?: BlockedBy[];
@@ -355,7 +355,7 @@ export function claimTask(
       agent: input.agent ?? existing.agent,
       status: "claimed",
       // A takeover resets the base: the old base described someone else's work.
-      baseCommit: takenOverFrom ? currentCommit(h.code) : existing.baseCommit ?? currentCommit(h.code),
+      baseCommit: input.baseCommit ?? (takenOverFrom ? currentCommit(h.code) : existing.baseCommit ?? currentCommit(h.code)),
       ...(takenOverFrom ? { takeovers: [...(existing.takeovers ?? []), { from: takenOverFrom, to: member, at }] } : {}),
       updatedAt: at,
     };

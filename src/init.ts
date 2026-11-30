@@ -121,6 +121,8 @@ const COMMIT_MSG_HOOK = `#!/bin/sh
 # teamhub: adds a Teamhub-Task trailer when you have exactly one claimed task.
 # Source: hooks/git/commit-msg.mjs. Never fails a commit.
 script="$(git rev-parse --show-toplevel)/hooks/git/commit-msg.mjs"
+# A linked worktree (teamhub start) may predate the committed hooks/: use the main checkout's copy.
+[ -f "$script" ] || script="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/hooks/git/commit-msg.mjs"
 [ -f "$script" ] && node "$script" "$1"
 exit 0
 `;

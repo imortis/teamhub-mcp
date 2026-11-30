@@ -2,7 +2,7 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildMcpServer } from "./mcp/server.js";
 import { args, UsageError, type Command } from "./cli/args.js";
-import { setupCommands } from "./cli/setup.js";
+import { setupCommands, shouldWelcome, WELCOME } from "./cli/setup.js";
 import { peopleCommands } from "./cli/people.js";
 import { githubCommands } from "./cli/github.js";
 import { plumbingCommands } from "./cli/plumbing.js";
@@ -19,6 +19,11 @@ if (command) {
     console.error(`teamhub: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(err instanceof UsageError ? 2 : 1);
   }
+}
+
+if (args.length === 0 && shouldWelcome()) {
+  console.log(WELCOME);
+  process.exit(0);
 }
 
 // Default: run as a local stdio MCP server. A harness (Claude Code, Cursor,

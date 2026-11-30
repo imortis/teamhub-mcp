@@ -27,6 +27,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { batchReadBlobs, canonicalPath, defaultBranch, gitCommonDir, hubBranch, hubReadRef, parseCommitRecords, readHubFilesFromRef } from "./git/repo.js";
 import { classifyOverlap, type HotspotSet } from "./hotspots.js";
+import { importLinkedTasks } from "./imports.js";
 import { entriesOverlap, normalizePath, overlapping } from "./scope.js";
 import { ACTIVE_STATUSES, normalizeTask } from "./store/tasks.js";
 import type { Task } from "./types.js";
@@ -186,17 +187,26 @@ function classify(codeRoot: string, headSha: string, file: string, before: Task 
 /* ------------------------------- relevance ------------------------------ */
 
 interface Relevance {
+  code: string;
   myScopes: string[][];
   hot: HotspotSet;
   tracked: () => string[];
 }
 
 /** "related" when the scope touches my active work; hotspotOnly when only on hotspots. */
-function relate(scope: string[], rel: Relevance): { related: boolean; hotspotOnly: boolean } {
+function relate(task: Pick<Task, "id" | "title" | "scope">, rel: Relevance): { related: boolean; hotspotOnly: boolean } {
+  const scope = task.scope;
   let related = false;
   let onlyHot = true;
   for (const mine of rel.myScopes) {
-    if (overlapping(scope, mine).length === 0) continue;
+    if (overlapping(scope, mine).length === 0) {
+      // No shared path, but their JS/TS files import mine or the reverse.
+      if (importLinkedTasks(rel.code, rel.tracked(), mine, [task], 300).importLinked.length > 0) {
+        related = true;
+        onlyHot = false;
+      }
+      continue;
+    }
     related = true;
     const kind = rel.hot.list.length ? classifyOverlap(scope, mine, rel.hot, rel.tracked()).kind : "conflict";
     if (kind !== "hotspot") onlyHot = false;
@@ -235,7 +245,7 @@ export function incoming(codeRoot: string, input: IncomingInput): IncomingResult
   }
 
   const mineActive = input.tasks.filter((t) => ACTIVE_STATUSES.includes(t.status) && isMine(t, input.member, worktree, claims));
-  const rel: Relevance = { myScopes: mineActive.map((t) => t.scope), hot: input.hot, tracked: memo(input.tracked) };
+  const rel: Relevance = { code: codeRoot, myScopes: mineActive.map((t) => t.scope), hot: input.hot, tracked: memo(input.tracked) };
   const events: IncomingEvent[] = [];
   let note: string | undefined;
   let truncated = false;
@@ -259,7 +269,7 @@ export function incoming(codeRoot: string, input: IncomingInput): IncomingResult
         const ev = classify(codeRoot, headSha, file, parseTask(before[i]), a);
         if (!ev) return;
         if (ev.kind === "declared" && ev.member === input.member) return; // my own new task
-        const r = relate(a.scope, rel);
+        const r = relate(a, rel);
         if (!r.related) return;
         events.push({ ...ev, ...(r.hotspotOnly ? { hotspotOnly: true } : {}) });
       });

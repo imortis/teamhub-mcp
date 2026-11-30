@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.4.0
+
+Agent swarms, a dashboard, and a 30-second demo.
+
+- **`teamhub start <taskId>`** gives the task its own git worktree and branch (`th/<id>-<slug>`), then claims it from inside that worktree, so its `baseCommit` is the branch's base and your other agents treat it as someone else's work. Running it again reuses the same worktree.
+- **`teamhub finish <taskId>`** removes the worktree and keeps the branch.
+  - It refuses while files are uncommitted, while the branch has commits that exist on no remote, or when run from inside that worktree; `--force` overrides the first two.
+- **`teamhub dashboard`** opens a local web page when run in a terminal. Piped output and `--json` are unchanged; `--text` forces the old text board. The page shows:
+  - changes touching your work, in progress, up for grabs, hotspots, recently done and recent decisions;
+  - a "why" lookup for any file and line.
+
+  How it's locked down:
+  - it listens on 127.0.0.1 only, behind a random token, and checks the Host header;
+  - the page is read-only, under a strict CSP, and inserts all data as text;
+  - it re-fetches every 30 s and shows an offline banner when it can't.
+- **`teamhub demo`** runs a narrated story in throwaway repos: an import-linked overlap, a refused claim, incoming events and `why`. Nothing is left behind unless you pass `--keep`.
+- Running `teamhub` with no command in a terminal prints a welcome instead of silently waiting as an MCP server (`TEAMHUB_FORCE_SERVER=1` to run it anyway).
+- Incoming events also count tasks linked to your work by JS/TS imports, not only by overlapping paths.
+- Hooks use `teamhub.member` and the worktree a task was claimed from, so the commit-msg trailer and the Stop hook follow the same "mine" rule as the server. The commit-msg hook also works in a worktree whose branch predates the committed `hooks/`.
+
 ## 2.3.0
 
 Aware while you work, and easier for people without an agent.

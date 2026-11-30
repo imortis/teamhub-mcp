@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 // Commands for people (no agent needed): status, claim, done, dashboard,
 // why, changelog.
 
@@ -6,8 +7,22 @@ import { whyText } from "../why.js";
 import { allBranchRefspecs, findRepoRoot, getMemberName, gitConfig, readHubFilesFromRef, refreshCodeRefs, trackedFiles } from "../git/repo.js";
 import { incoming, readCursor, type IncomingEvent } from "../incoming.js";
 import { loadHotspots } from "../hotspots.js";
+import { finishTask, startHint, startTask } from "../worktree.js";
 import { normalizeTask } from "../store/tasks.js";
 import type { Task } from "../types.js";
+
+/** Opens a URL in the default browser; on failure the printed URL is enough. */
+function openBrowser(url: string): void {
+  const [cmd, cmdArgs] =
+    process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
+  try {
+    const child = spawn(cmd, cmdArgs, { detached: true, stdio: "ignore" });
+    child.on("error", () => console.log("Couldn't open a browser: open the URL above yourself."));
+    child.unref();
+  } catch {
+    console.log("Couldn't open a browser: open the URL above yourself.");
+  }
+}
 
 function eventLine(e: IncomingEvent): string {
   const when = e.at.slice(11, 16);
@@ -138,6 +153,28 @@ export const peopleCommands: Record<string, Command> = {
     }
   },
 
+  // One worktree + branch per task, claimed from inside it (F5).
+  start: () => {
+    const taskId = args[1];
+    if (!taskId || taskId.startsWith("--")) throw new UsageError("Usage: teamhub start <taskId> [--base <ref>] [--json]");
+    const r = startTask(startDir(), taskId, { base: flag("--base"), memberName: flag("--as") });
+    if (args.includes("--json")) console.log(JSON.stringify(r, null, 2));
+    else {
+      console.log(`${r.reused ? "Reusing" : "Created"} worktree for ${r.taskId} on branch ${r.branch}:`);
+      console.log(`  ${startHint(r)}`);
+      console.log(`When the work is merged or pushed: teamhub finish ${r.taskId}`);
+    }
+  },
+
+  finish: () => {
+    const taskId = args[1];
+    if (!taskId || taskId.startsWith("--")) throw new UsageError("Usage: teamhub finish <taskId> [--force] [--json]");
+    const r = finishTask(startDir(), taskId, { force: args.includes("--force") });
+    if (args.includes("--json")) console.log(JSON.stringify(r, null, 2));
+    else if (r.removed) console.log(`Removed ${r.path}. Branch ${r.branch} is kept.`);
+    else console.log(`No worktree for ${taskId} anymore${r.path ? ` (${r.path} was already deleted; cleaned up git's record)` : ""}.`);
+  },
+
   claim: () => {
     const taskId = args[1];
     if (!taskId) throw new Error("Usage: teamhub claim <taskId>   (see ids with: teamhub status)");
@@ -176,7 +213,20 @@ export const peopleCommands: Record<string, Command> = {
     if (t.pushNotice) console.log(t.pushNotice);
   },
 
-  dashboard: () => {
+  // In a terminal: the local web dashboard. With --json, --text or piped
+  // output: the 2.2 text board, byte for byte (D19).
+  dashboard: async () => {
+    if (args.includes("--web") || (!args.includes("--json") && !args.includes("--text") && process.stdout.isTTY)) {
+      const { startDashboard } = await import("../dashboard/server.js");
+      const portRaw = flag("--port");
+      const d = await startDashboard(startDir(), { port: portRaw ? Number(portRaw) : undefined });
+      console.log(`teamhub dashboard: ${d.url}`);
+      console.log("Local to this computer only. Ctrl-C to stop.");
+      if (!args.includes("--no-open")) openBrowser(d.url);
+      await new Promise<void>((resolve) => process.on("SIGINT", () => resolve()));
+      await d.close();
+      return;
+    }
     const context = getContext(startDir());
     if (args.includes("--json")) {
       console.log(JSON.stringify(context, null, 2));

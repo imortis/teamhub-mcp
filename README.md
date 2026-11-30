@@ -56,7 +56,12 @@ Overlap used to be checked once, when a task was declared. Now:
 - **The edit hook names active tasks covering the file** you're about to change (`activeOverlaps`), before you overwrite someone's work in progress.
 - **`teamhub watch`** prints the same events live, every 30 seconds (`--interval`, minimum 10).
 - **Hotspots.** Files that most tasks touch (learned from finished tasks, or listed in `.teamhub/hotspots`, one glob per line, `!path` to exclude) get softer advice instead of conflict warnings: keep the edit small and push soon. Naming a hotspot file exactly in your scope still counts as a conflict.
-- **Several agents, one person.** A task you claimed from another git worktree of the same clone counts as someone else's, so your parallel agents warn each other.
+- **Several agents, one person.** A task you claimed from another git worktree of the same clone counts as someone else's, so your parallel agents warn each other. `teamhub start <taskId>` creates that worktree and branch and claims the task from inside it. `teamhub finish <taskId>` cleans up; it refuses while work is uncommitted or unpushed.
+
+### See it, then show it (2.4)
+
+- `npx -y teamhub-mcp@2 demo`: a 30-second story in throwaway repos (overlap, refused claim, incoming, `why`), without touching yours.
+- `npx -y teamhub-mcp@2 dashboard`: a local web page with the board, changes touching your work, hotspots, recent decisions and a "why" lookup. It's only reachable from your own computer.
 
 After upgrading a repo set up with 2.2, run `npx -y teamhub-mcp@2 init --force` once. It rewrites only the `hooks/` scripts and merges hook entries into `.claude/settings.json`; nothing else is touched. Until then, older hook copies still show the new warning as a "teamhub notice (not a commit)" line. `teamhub doctor` tells you when your copies are older than the package.
 
@@ -240,7 +245,6 @@ I looked into this seriously before deciding against it. There's a study measuri
 ## What's next
 
 - Live Codex CLI hooks, if upstream adds them (today: the AGENTS.md block).
-- A small local web dashboard (planned for 2.4, with `teamhub start`/`finish` for one worktree per task and a `teamhub demo`).
 - Turning the scope-overlap warning into an actual block, with a way to negotiate instead of just flagging it.
 - The `PreToolUse` gate for Cursor, once I can confirm it actually works there.
 - Confirming the Antigravity hooks against a real install, not just the test suite.

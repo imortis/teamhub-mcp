@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
+// teamhub-hook-version: 2.4.0 (teamhub doctor compares this with the installed package)
 // Claude Code Stop hook: when the agent is about to stop while it still owns
 // a task with changes since the claim, ask it (once per task per session)
 // to close the task properly: get_diff_for_task, then update_task_status
