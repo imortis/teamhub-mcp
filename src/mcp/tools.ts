@@ -1,4 +1,5 @@
-import { isAbsolute, relative as relativePath, resolve as resolvePath } from "node:path";
+import { basename as basenamePath, dirname as dirnamePath, isAbsolute, join as joinPath, relative as relativePath, resolve as resolvePath } from "node:path";
+import { realpathSync } from "node:fs";
 import { customAlphabet } from "nanoid";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
@@ -691,10 +692,28 @@ export function checkFileBeforeEdit(
  * with `git show`, and the fetch is throttled and backgrounded by the
  * caller (throttledFetch).
  */
+/** Real path of `p`, or of its nearest existing ancestor plus the rest (the file may not exist yet). */
+function realish(p: string): string {
+  let head = resolvePath(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return joinPath(realpathSync.native(head), ...tail.reverse());
+    } catch {
+      const parent = dirnamePath(head);
+      if (parent === head) return resolvePath(p);
+      tail.push(basenamePath(head));
+      head = parent;
+    }
+  }
+}
+
 /** A path as seen from the repo root, with forward slashes; paths outside the repo are returned as given. */
 function repoRelative(code: string, cwd: string, filePath: string): string {
   const abs = isAbsolute(filePath) ? filePath : resolvePath(cwd, filePath);
-  const rel = relativePath(code, abs);
+  // Compare real paths: on macOS /var is a symlink to /private/var, so the
+  // editor's path and the repo root can name the same folder differently.
+  const rel = relativePath(realish(code), realish(abs));
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return filePath;
   return rel.split("\\").join("/");
 }

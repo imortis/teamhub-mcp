@@ -333,11 +333,14 @@ export async function testWave1(t) {
 
       // A 2.2 copy of the hook scripts, run against this package.
       const old = join(base, "old");
-      for (const f of ["hooks/claude-code/pre-edit-check.mjs", "hooks/lib/run-hub-server.mjs", "hooks/lib/session-marker.mjs", "hooks/lib/repo-root.mjs"]) {
+      const hasOld = spawnSync("git", ["cat-file", "-e", "7fc3d5d^{commit}"], { cwd: pkgRoot }).status === 0;
+      if (!hasOld) console.log("  skip  2.2 hook copy check (commit 7fc3d5d not in this checkout; CI uses fetch-depth: 0)");
+      for (const f of hasOld ? ["hooks/claude-code/pre-edit-check.mjs", "hooks/lib/run-hub-server.mjs", "hooks/lib/session-marker.mjs", "hooks/lib/repo-root.mjs"] : []) {
         const text = spawnSync("git", ["show", `7fc3d5d:${f}`], { cwd: pkgRoot, encoding: "utf8" }).stdout;
         fs.mkdirSync(join(old, f, ".."), { recursive: true });
         fs.writeFileSync(join(old, f), text);
       }
+      if (hasOld) {
       const r22 = spawnSync(process.execPath, [join(old, "hooks", "claude-code", "pre-edit-check.mjs")], {
         input: JSON.stringify({ tool_input: { file_path: join(work, "src", "pay", "a.ts") } }),
         cwd: work,
@@ -346,6 +349,7 @@ export async function testWave1(t) {
         timeout: 30000,
       });
       check("hook (2.2 copy): shows the overlap as a 'teamhub notice (not a commit)'", /teamhub notice \(not a commit\)/.test(r22.stdout) && r22.stdout.includes(theirs.id), (r22.stdout + r22.stderr).slice(0, 300));
+      }
     } finally {
       cleanup(base);
     }
