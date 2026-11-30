@@ -17,9 +17,13 @@ import { createHash } from "node:crypto";
 function canonicalRoot(repoRoot) {
   let real;
   try {
-    real = realpathSync(repoRoot);
+    real = realpathSync.native(repoRoot);
   } catch {
-    real = repoRoot;
+    try {
+      real = realpathSync(repoRoot);
+    } catch {
+      real = repoRoot;
+    }
   }
   return process.platform === "win32" ? real.toLowerCase() : real;
 }

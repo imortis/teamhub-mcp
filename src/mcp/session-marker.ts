@@ -31,14 +31,20 @@ import { createHash } from "node:crypto";
  * stays `C:\FOO`, it doesn't become `C:\foo`) - so an explicit lowercase is
  * also needed, and only on win32: POSIX filesystems are usually
  * case-sensitive, where lowercasing would wrongly treat two distinct repos
- * (`~/Repo` and `~/repo`) as the same one.
+ * (`~/Repo` and `~/repo`) as the same one. On macOS (case-insensitive
+ * APFS by default) `realpathSync.native` returns the true on-disk case,
+ * so it is tried first.
  */
 function canonicalRoot(repoRoot: string): string {
   let real: string;
   try {
-    real = realpathSync(repoRoot);
+    real = realpathSync.native(repoRoot);
   } catch {
-    real = repoRoot; // doesn't exist (shouldn't happen - callers always found a real .git) - hash the raw string rather than throw
+    try {
+      real = realpathSync(repoRoot);
+    } catch {
+      real = repoRoot; // doesn't exist (shouldn't happen - callers always found a real .git) - hash the raw string rather than throw
+    }
   }
   return process.platform === "win32" ? real.toLowerCase() : real;
 }

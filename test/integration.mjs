@@ -591,20 +591,26 @@ async function testClaudeCodeHookInjection() {
     const { markSessionActive } = await import("../dist/mcp/session-marker.js");
     const differentlyCased = work.toUpperCase();
     check("the casing variant actually differs from the real path (test is meaningful)", differentlyCased !== work);
-    markSessionActive(differentlyCased);
+    // Only meaningful where the filesystem is case-insensitive (Windows,
+    // default macOS); on Linux the uppercased path is a different folder.
+    if (!existsSync(differentlyCased)) {
+      console.log("  skip  case-insensitive marker check (filesystem is case-sensitive)");
+    } else {
+      markSessionActive(differentlyCased);
 
-    const nowOpen = runHook("claude-code/pre-edit-check.mjs", { tool_input: { file_path: "app.js" } }, work);
-    let nowOpenParsed = null;
-    try {
-      nowOpenParsed = JSON.parse(nowOpen.stdout);
-    } catch {
-      /* absence of a deny response is itself the pass condition here */
+      const nowOpen = runHook("claude-code/pre-edit-check.mjs", { tool_input: { file_path: "app.js" } }, work);
+      let nowOpenParsed = null;
+      try {
+        nowOpenParsed = JSON.parse(nowOpen.stdout);
+      } catch {
+        /* absence of a deny response is itself the pass condition here */
+      }
+      check(
+        "gate recognizes a marker written under a different-cased path to the same repo",
+        nowOpenParsed?.hookSpecificOutput?.permissionDecision !== "deny",
+        nowOpen.stdout.slice(0, 200)
+      );
     }
-    check(
-      "gate recognizes a marker written under a different-cased path to the same repo",
-      nowOpenParsed?.hookSpecificOutput?.permissionDecision !== "deny",
-      nowOpen.stdout.slice(0, 200)
-    );
 
     const injectionMarker = join(base, "injected-by-claude-hook.txt");
     const injectionPayload = `evil & echo INJECTED > "${injectionMarker}"`;
