@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // git commit-msg hook (installed by `teamhub init` into .git/hooks/commit-msg).
 // Adds a `Teamhub-Task: <id>` trailer when the committer has exactly one
 // claimed or in-progress task in this clone, so `teamhub why` can link the

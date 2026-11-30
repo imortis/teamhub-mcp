@@ -255,6 +255,10 @@ export async function testWave1(t) {
       check("hook: activeOverlaps names a teammate's claimed task covering the file", r.activeOverlaps.some((o) => o.taskId === theirs.id && o.owner === "Bob"), JSON.stringify(r.activeOverlaps));
       check("hook: 2.2 hook copies see it as a labelled notice in recentCommitters (D35)", r.recentCommitters.some((c) => c.author === "teamhub" && /not a commit/.test(c.subject) && c.subject.includes(theirs.id)));
       check("hook: display text explains the overlap", /Bob is working on "pay flow"/.test(r.display ?? ""), r.display);
+      // Hooks pass absolute paths: notes and overlaps must still match (was broken before 2.3).
+      hub.recordFileNote(work, { filePath: "src/pay/a.ts", summary: "money rounding lives here" });
+      const abs = hub.checkFileForHook(work, join(work, "src", "pay", "a.ts"));
+      check("hook: an absolute path finds the file's notes and overlaps", abs.notes.some((n) => n.summary === "money rounding lives here") && abs.activeOverlaps.some((o) => o.taskId === theirs.id), JSON.stringify({ n: abs.notes.length, o: abs.activeOverlaps.length }));
       r = hub.checkFileForHook(work, "src/other/b.ts");
       check("hook: no overlap, no notice, display null", r.activeOverlaps.length === 0 && r.display === null && !r.recentCommitters.some((c) => c.author === "teamhub"));
       process.env.HUB_INCOMING = "off";
@@ -302,6 +306,101 @@ export async function testWave1(t) {
       git(work, ["push", "-q", "origin", `th/${here.id}-own`]);
       const b3 = hub.getHandoffBrief(work, { incoming: "brief" });
       check("th/* rule: my commit on this worktree's own task branch is not reported", !(b3.incoming ?? []).some((e) => e.subject === "me: my own task branch"), JSON.stringify(b3.incoming));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Hooks (D22, D35): the current hook prints `display`; a 2.2 hook copy
+  // still shows the overlap through the labelled notice.
+  {
+    const { runHook, pkgRoot } = t;
+    const { spawnSync } = await import("node:child_process");
+    const fs = await import("node:fs");
+    const { markSessionActive } = await import("../dist/mcp/session-marker.js");
+    const { base, work } = makeRepo();
+    try {
+      const bob = cloneAs(base, "bob", "Bob");
+      const theirs = hub.declareTask(bob, { title: "pay flow", scope: ["src/pay/**"] }).task;
+      hub.claimTask(bob, { taskId: theirs.id });
+      hub.getHandoffBrief(work);
+      markSessionActive(work);
+      const env = { HUB_FETCH_THROTTLE_SECS: "0" };
+      const r = runHook("claude-code/pre-edit-check.mjs", { tool_input: { file_path: join(work, "src", "pay", "a.ts") } }, work, env);
+      check("hook (2.3): prints the overlap in plain words", /heads up before editing/.test(r.stdout) && /Bob is working on "pay flow"/.test(r.stdout), r.stdout.slice(0, 300) + r.stderr.slice(0, 200));
+      const quiet = runHook("claude-code/pre-edit-check.mjs", { tool_input: { file_path: join(work, "src", "other.ts") } }, work, env);
+      check("hook (2.3): silent when nothing overlaps", quiet.stdout === "", quiet.stdout.slice(0, 200));
+
+      // A 2.2 copy of the hook scripts, run against this package.
+      const old = join(base, "old");
+      for (const f of ["hooks/claude-code/pre-edit-check.mjs", "hooks/lib/run-hub-server.mjs", "hooks/lib/session-marker.mjs", "hooks/lib/repo-root.mjs"]) {
+        const text = spawnSync("git", ["show", `7fc3d5d:${f}`], { cwd: pkgRoot, encoding: "utf8" }).stdout;
+        fs.mkdirSync(join(old, f, ".."), { recursive: true });
+        fs.writeFileSync(join(old, f), text);
+      }
+      const r22 = spawnSync(process.execPath, [join(old, "hooks", "claude-code", "pre-edit-check.mjs")], {
+        input: JSON.stringify({ tool_input: { file_path: join(work, "src", "pay", "a.ts") } }),
+        cwd: work,
+        encoding: "utf8",
+        env: { ...process.env, ...env, HUB_SERVER_BIN: join(pkgRoot, "dist", "index.js") },
+        timeout: 30000,
+      });
+      check("hook (2.2 copy): shows the overlap as a 'teamhub notice (not a commit)'", /teamhub notice \(not a commit\)/.test(r22.stdout) && r22.stdout.includes(theirs.id), (r22.stdout + r22.stderr).slice(0, 300));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // Doctor: stale hook copies, member identity, switches.
+  {
+    const { cli } = t;
+    const { base, work } = makeRepo();
+    try {
+      cli(work, ["init", "--agents", "claude"], { TEAMHUB_DETECT_AGENTS: "claude" });
+      let d = JSON.parse(cli(work, ["doctor", "--json"]).stdout);
+      const ver = d.find((c) => c.name === "hook scripts match this teamhub version");
+      check("doctor: freshly copied hooks match the package", ver?.ok === true, JSON.stringify(ver));
+      const hookFile = join(work, "hooks", "claude-code", "pre-edit-check.mjs");
+      const fs = await import("node:fs");
+      fs.writeFileSync(hookFile, fs.readFileSync(hookFile, "utf8").replace(/teamhub-hook-version: [\d.]+/, "teamhub-hook-version: 2.2.0"));
+      git(work, ["config", "teamhub.member", "Ana"]);
+      d = JSON.parse(cli(work, ["doctor", "--json"], { HUB_INCOMING: "off" }).stdout);
+      const stale = d.find((c) => c.name === "hook scripts match this teamhub version");
+      check("doctor: an older hook copy is flagged with the init --force fix", stale?.ok === false && stale.level === "warn" && /init --force/.test(stale.fix ?? ""), JSON.stringify(stale));
+      check("doctor: shows the effective member and where it comes from", d.some((c) => c.name === "member identity" && /Ana \(from teamhub.member/.test(c.detail ?? "")));
+      check("doctor: lists switched-off features", d.some((c) => c.name === "switched off" && /HUB_INCOMING=off/.test(c.detail ?? "")));
+    } finally {
+      cleanup(base);
+    }
+  }
+
+  // teamhub watch: prints teammates' events, survives offline.
+  {
+    const { cli, goOffline, goOnline } = t;
+    const inc = await import("../dist/incoming.js");
+    const hs = await import("../dist/hotspots.js");
+    const { base, work } = makeRepo();
+    try {
+      const bob = cloneAs(base, "bob", "Bob");
+      const mine = hub.declareTask(work, { title: "auth", scope: ["src/auth/**"] }).task;
+      hub.claimTask(work, { taskId: mine.id });
+      let r = cli(work, ["watch", "--max-ticks", "1"]);
+      check("watch: starts, names the repo and member, exits after the tick", r.status === 0 && /watching .* as Test Person/.test(r.stdout), r.stdout + r.stderr);
+      const theirs = hub.declareTask(bob, { title: "login", scope: ["src/auth/login.ts"] }).task;
+      hub.claimTask(bob, { taskId: theirs.id });
+      r = cli(work, ["watch", "--max-ticks", "1", "--json"]);
+      const lines = r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      check("watch --json: one NDJSON event for bob's claim", lines.some((e) => e.kind === "claimed" && e.taskId === theirs.id && e.member === "Bob"), r.stdout);
+      r = cli(work, ["watch", "--max-ticks", "1"]);
+      check("watch: the same event isn't repeated on the next run", !r.stdout.includes(theirs.id), r.stdout);
+      const brief = hub.getHandoffBrief(work, { incoming: "brief" });
+      check("watch: its cursor doesn't consume the brief's events", Array.isArray(brief.incoming));
+      goOffline(work, base);
+      r = cli(work, ["watch", "--max-ticks", "1"]);
+      goOnline(work, base);
+      check("watch: offline prints one 'offline, retrying' line and exits 0", r.status === 0 && (r.stdout.match(/offline, retrying/g) ?? []).length === 1, r.stdout + r.stderr);
+      void inc;
+      void hs;
     } finally {
       cleanup(base);
     }

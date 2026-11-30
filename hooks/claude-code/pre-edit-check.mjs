@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Claude Code PreToolUse hook - fires right before Edit/Write. Pure Node -
 // no bash dependency.
 //
@@ -87,6 +88,24 @@ try {
   const output = runHubServer(["check-file"], { env: { ...process.env, HUB_CHECK_FILE_PATH: filePath } });
   result = JSON.parse(output);
 } catch {
+  process.exit(0);
+}
+
+// 2.3+: the package decides what's worth saying and returns it as
+// `display` (null = nothing). Older packages don't send it: fall back to
+// the 2.2 rule, so this copy works with either.
+if (typeof result.display === "string" || result.display === null) {
+  if (result.display) {
+    console.log(`## teamhub: heads up before editing ${filePath}`);
+    console.log("");
+    console.log(result.display);
+    console.log("");
+    console.log("Read this before proceeding, don't assume your session-start context is still current. Details:");
+    console.log("");
+    console.log("```json");
+    console.log(JSON.stringify(result, null, 2));
+    console.log("```");
+  }
   process.exit(0);
 }
 

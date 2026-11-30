@@ -3,10 +3,22 @@
 // init, why does my agent see nothing?" - this answers it without a human.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MIN_GIT_VERSION, findRepoRoot, hasRemote, hubBranch } from "./git/repo.js";
+import { MIN_GIT_VERSION, findRepoRoot, getMemberName, gitCommonDir, gitConfig, hasRemote, hubBranch } from "./git/repo.js";
+import { KILL_SWITCHES } from "./incoming.js";
+
+/** "2.3.0" -> [2, 3, 0]; unparseable -> null. */
+function semver(v: string | undefined): number[] | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v ?? "");
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** The version stamped in a copied hook script ("teamhub-hook-version: x.y.z"), if any. */
+export function hookScriptVersion(text: string): string | undefined {
+  return /teamhub-hook-version:\s*(\d+\.\d+\.\d+)/.exec(text)?.[1];
+}
 import { detectAgents, type AgentId } from "./init.js";
 
 export interface DoctorCheck {
@@ -150,6 +162,41 @@ export function runDoctor(cwd: string, opts: { pkgRoot: string }): DoctorCheck[]
     } finally {
       rmSync(emptyTmp, { recursive: true, force: true });
     }
+  }
+
+  // Copied hook scripts don't update with the package: flag an older copy
+  // (D22). init --force rewrites only hooks/ scripts and merges hook entries
+  // into .claude/settings.json; nothing else is overwritten.
+  if (existsSync(hookScript)) {
+    const pkgVersion = readJson(join(opts.pkgRoot, "package.json"))?.version as string | undefined;
+    const hookVersion = hookScriptVersion(readFileSync(hookScript, "utf8"));
+    const have = semver(hookVersion);
+    const want = semver(pkgVersion);
+    const stale = !have || (!!want && (have[0] < want[0] || (have[0] === want[0] && have[1] < want[1])));
+    add({
+      name: "hook scripts match this teamhub version",
+      ok: !stale,
+      level: "warn",
+      detail: stale ? `hooks/ copied from ${hookVersion ?? "a version before 2.3"}, package is ${pkgVersion ?? "unknown"}: newer edit-time warnings won't show` : hookVersion,
+      fix: "npx -y teamhub-mcp@2 init --force (rewrites only the hooks/ scripts and merges hook entries into .claude/settings.json; other files are left alone).",
+    });
+  }
+
+  // Who "me" is, what's switched off, and where incoming stands.
+  const memberSource = gitConfig(root, "teamhub.member") ? "teamhub.member" : gitConfig(root, "user.name") ? "git user.name" : "OS user";
+  add({ name: "member identity", ok: true, level: "warn", detail: `${getMemberName(root)} (from ${memberSource}; set with: git config teamhub.member "<name>")` });
+  const off = KILL_SWITCHES.filter((k) => process.env[k.env] === "off");
+  if (off.length) add({ name: "switched off", ok: true, level: "warn", detail: off.map((k) => `${k.env}=off (${k.silences})`).join("; ") });
+  try {
+    const dir = gitCommonDir(root);
+    const cursors = readdirSync(dir).filter((f) => /^teamhub-seen-(brief|watch)-/.test(f));
+    const ages = cursors.map((f) => {
+      const mins = Math.round((Date.now() - statSync(join(dir, f)).mtimeMs) / 60000);
+      return `${f.split("-")[2]} ${mins}m ago`;
+    });
+    add({ name: "incoming cursors", ok: true, level: "warn", detail: cursors.length ? ages.join(", ") : "none yet (created by the first brief or watch)" });
+  } catch {
+    /* not a git repo: reported above */
   }
 
   // 1.x leftovers

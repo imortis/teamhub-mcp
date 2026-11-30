@@ -40,10 +40,25 @@ Teammates who aren't using an agent right now can still see and move tasks:
 
 ```bash
 npx -y teamhub-mcp@2 status                      # in progress, up for grabs, recently done
+npx -y teamhub-mcp@2 add "Fix login" --scope "src/auth/**"   # create a task (overlap warnings included)
 npx -y teamhub-mcp@2 claim <taskId>
+npx -y teamhub-mcp@2 release <taskId> --reason "blocked on design"   # give it back
 npx -y teamhub-mcp@2 done <taskId> --built "what you built" --file src/x.ts --decision "chose X :: because Y"
+npx -y teamhub-mcp@2 watch                       # live feed of claims and pushes touching your work
 npx -y teamhub-mcp@2 changelog --since 3d
 ```
+
+### Aware while you work (2.3)
+
+Overlap used to be checked once, when a task was declared. Now:
+
+- **The session brief lists `incoming`**: what teammates did since you last looked that touches your active work. That covers claims, takeovers and finished or abandoned tasks in your scope, plus commits to your files, including pushes to branches that haven't merged yet.
+- **The edit hook names active tasks covering the file** you're about to change (`activeOverlaps`), before you overwrite someone's work in progress.
+- **`teamhub watch`** prints the same events live, every 30 seconds (`--interval`, minimum 10).
+- **Hotspots.** Files that most tasks touch (learned from finished tasks, or listed in `.teamhub/hotspots`, one glob per line, `!path` to exclude) get softer advice instead of conflict warnings: keep the edit small and push soon. Naming a hotspot file exactly in your scope still counts as a conflict.
+- **Several agents, one person.** A task you claimed from another git worktree of the same clone counts as someone else's, so your parallel agents warn each other.
+
+After upgrading a repo set up with 2.2, run `npx -y teamhub-mcp@2 init --force` once. It rewrites only the `hooks/` scripts and merges hook entries into `.claude/settings.json`; nothing else is touched. Until then, older hook copies still show the new warning as a "teamhub notice (not a commit)" line. `teamhub doctor` tells you when your copies are older than the package.
 
 And anyone can open the `hub` branch on GitHub: its `README.md` is a status board, regenerated on every task change, listing who's doing what, what's blocked and what just finished.
 
@@ -108,6 +123,11 @@ One file per record is the important decision here. Two people writing "at the s
 | `HUB_LEASE_HOURS` | `24` | A claim nobody has updated for this long (plus 15 minutes for clock skew) can be taken over with `claim_task`. Any status update, including `in_progress` → `in_progress`, renews it. |
 | `HUB_SQUASH_WINDOW_SECS` | `600` | Activity pings from one session within this window share one hub commit. `0` disables. |
 | `HUB_FETCH_THROTTLE_SECS` | `120` | Edit-time hooks fetch at most this often, in the background, waiting at most 3 seconds. So an edit-time warning can be up to this old. |
+| `HUB_WATCH_SECS` | `30` | How often `teamhub watch` fetches (minimum 10). |
+| `HUB_INCOMING` | on | `off` silences incoming events and the edit-time `activeOverlaps` warning. |
+| `HUB_HOTSPOTS` | on | `off` turns hotspot detection off everywhere. |
+
+Who "you" are: git config `teamhub.member` if set (`git config teamhub.member "Ana"`), else git `user.name`. The same name is used by the MCP server, the CLI and the hooks, and hub commits are authored as that member.
 
 If your host builds a preview for every pushed branch (Vercel, Netlify), exclude the hub branch, or every teamhub write triggers a build.
 
@@ -220,7 +240,7 @@ I looked into this seriously before deciding against it. There's a study measuri
 ## What's next
 
 - Live Codex CLI hooks, if upstream adds them (today: the AGENTS.md block).
-- A small local web dashboard on top of the same data `dashboard --json` already returns.
+- A small local web dashboard (planned for 2.4, with `teamhub start`/`finish` for one worktree per task and a `teamhub demo`).
 - Turning the scope-overlap warning into an actual block, with a way to negotiate instead of just flagging it.
 - The `PreToolUse` gate for Cursor, once I can confirm it actually works there.
 - Confirming the Antigravity hooks against a real install, not just the test suite.

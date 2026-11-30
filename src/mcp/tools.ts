@@ -1,3 +1,4 @@
+import { isAbsolute, relative as relativePath, resolve as resolvePath } from "node:path";
 import { customAlphabet } from "nanoid";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
@@ -690,6 +691,14 @@ export function checkFileBeforeEdit(
  * with `git show`, and the fetch is throttled and backgrounded by the
  * caller (throttledFetch).
  */
+/** A path as seen from the repo root, with forward slashes; paths outside the repo are returned as given. */
+function repoRelative(code: string, cwd: string, filePath: string): string {
+  const abs = isAbsolute(filePath) ? filePath : resolvePath(cwd, filePath);
+  const rel = relativePath(code, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return filePath;
+  return rel.split("\\").join("/");
+}
+
 export function checkFileForHook(
   cwd: string,
   filePath: string,
@@ -703,6 +712,9 @@ export function checkFileForHook(
 } {
   const code = findRepoRoot(cwd);
   const member = actor(code, memberName);
+  // Hooks pass the editor's path, usually absolute: make it repo-relative,
+  // or notes, scopes and hotspots (all repo-relative) never match.
+  filePath = repoRelative(code, cwd, filePath);
   const safe = sanitizeRelativePath(filePath).split("\\").join("/");
   const prefix = `.hub/notes/${safe}/`;
   const notes = readHubFilesFromRef(code, prefix)

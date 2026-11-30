@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.3.0
+
+Aware while you work, and easier for people without an agent.
+
+- **Incoming awareness.** `get_handoff_brief` returns `incoming`: teammates' claims, takeovers, finished and abandoned tasks in your scope, plus commits to your files, since you last looked.
+  - Task events come from diffing the hub's task records, so 2.2 teammates' changes show too.
+  - Commit events track each remote branch, so pushes made after a commit was authored still appear. The brief fetches every branch, so unmerged work is visible. A newly seen branch reports at most 20 commits.
+- **`teamhub watch`.** A live feed of the same events, every 30 s (`HUB_WATCH_SECS`).
+- **Edit-time overlap.** `check_file_before_edit` and the edit hook return `activeOverlaps`: active tasks by others covering the file. Hooks print a ready-made `display` text. Hook copies from 2.2 see it as a labelled "teamhub notice (not a commit)".
+- **Hotspots.** Learned (in 3 of the latest 50 finished tasks) or declared in `.teamhub/hotspots`, with `!negation`.
+  - `declare_task` reports overlaps that only meet on hotspots, through directories or globs, in a new `hotspots` list instead of `conflicts`.
+  - Naming the file exactly stays a conflict.
+- **Identity.**
+  - git config `teamhub.member` is used by the MCP server, CLI and hooks alike.
+  - Hub commits, including squashed activity commits, are authored as the acting member.
+  - A task claimed from another worktree of the same clone counts as someone else's, so one person's parallel agents warn each other. Claims made before 2.3 count as yours everywhere.
+- **`teamhub add` and `teamhub release`** for people without an agent. Usage errors exit 2; refused actions exit 1.
+- **Doctor** flags hook copies older than the package, and shows the effective member, switched-off features and incoming cursors.
+- **Off switches:** `HUB_INCOMING=off`, `HUB_HOTSPOTS=off`.
+- **Faster hub reads.** All records come through one `git cat-file --batch` process.
+- **Internal.** The CLI is split into `src/cli/*` modules.
+- **Fix.** The hourly closed-issue sync at session start never ran: its file pattern had lost its backslashes.
+
 ## 2.2.0
 
 Smarter coordination, reach, and intent memory.

@@ -23,6 +23,8 @@ For people (no agent needed)
                                            give a task back
   teamhub done <taskId> --built "<what>" (--file <path> ... | --no-files)
                [--decision "<choice> :: <why>"] ...
+  teamhub watch [--interval 30] [--json]   live feed of teammates' claims and pushes
+                                           that touch your work
   teamhub changelog [--since 7d|12h|2w|YYYY-MM-DD] [--json]
   teamhub why <file>[:line] [--json] [--include-abandoned]
                                            the task and decisions behind the code

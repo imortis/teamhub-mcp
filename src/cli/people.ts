@@ -3,6 +3,25 @@
 
 import { getContext, getHandoffBrief, getChangelog, claimTask, declareTask, updateTaskStatus, leaseExpired, explainLine } from "../mcp/tools.js";
 import { whyText } from "../why.js";
+import { allBranchRefspecs, findRepoRoot, getMemberName, gitConfig, readHubFilesFromRef, refreshCodeRefs, trackedFiles } from "../git/repo.js";
+import { incoming, readCursor, type IncomingEvent } from "../incoming.js";
+import { loadHotspots } from "../hotspots.js";
+import { normalizeTask } from "../store/tasks.js";
+import type { Task } from "../types.js";
+
+function eventLine(e: IncomingEvent): string {
+  const when = e.at.slice(11, 16);
+  const hot = e.hotspotOnly || e.kind === "hotspot_edit" ? " [hotspot]" : "";
+  switch (e.kind) {
+    case "commit":
+    case "hotspot_edit":
+      return `${when}  ${e.member} pushed to ${e.ref}: ${e.subject} (${(e.files ?? []).join(", ")})${e.more ? ` +${e.more} more` : ""}${hot}`;
+    case "takeover":
+      return `${when}  ${e.member} took over ${e.taskId} "${e.title}" from ${e.from}${hot}`;
+    default:
+      return `${when}  ${e.member} ${e.kind} ${e.taskId} "${e.title}"${hot}`;
+  }
+}
 import { args, flag, flags, startDir, UsageError, type Command } from "./args.js";
 
 const ADD_USAGE = 'Usage: teamhub add "<title>" --scope <path> [--scope <path> ...] [--depends-on <id>] [--interface-file <path>] [--claim] [--json]';
@@ -77,6 +96,46 @@ export const peopleCommands: Record<string, Command> = {
     if (args.includes("--json")) console.log(JSON.stringify({ taskId: t.id, status: t.status }, null, 2));
     else console.log(`Released ${t.id} "${t.title}". Anyone can claim it now.`);
     if (t.pushNotice && !args.includes("--json")) console.log(t.pushNotice);
+  },
+
+  // Live feed of teammates' claims and pushes that touch your work (F2).
+  watch: async () => {
+    const raw = Number(flag("--interval") ?? process.env.HUB_WATCH_SECS ?? 30);
+    const interval = Math.max(10, Number.isFinite(raw) ? raw : 30);
+    const maxTicks = flag("--max-ticks") ? Number(flag("--max-ticks")) : Infinity; // for tests
+    const json = args.includes("--json");
+    const code = findRepoRoot(startDir());
+    const member = flag("--as") ?? getMemberName(code);
+    const myEmail = gitConfig(code, "user.email");
+    const cursor = readCursor(code, "watch", member);
+    if (!json) console.log(`watching ${code} as ${member}, cursor ${cursor?.hub?.slice(0, 7) ?? "new"}; every ${interval}s, Ctrl-C to stop`);
+    let stop = false;
+    process.on("SIGINT", () => {
+      stop = true;
+      process.exit(0);
+    });
+    let offline = false;
+    for (let tick = 0; tick < maxTicks && !stop; tick++) {
+      const fetched = refreshCodeRefs(code, 20_000, allBranchRefspecs());
+      if (!fetched.ok && !offline) {
+        offline = true;
+        if (json) console.log(JSON.stringify({ at: new Date().toISOString(), kind: "offline", message: fetched.message }));
+        else console.log(`offline, retrying every ${interval}s (${fetched.message ?? "fetch failed"})`);
+      } else if (fetched.ok) offline = false;
+      const tasks = readHubFilesFromRef(code, ".hub/tasks/")
+        .map((f) => {
+          try {
+            return normalizeTask(JSON.parse(f.content));
+          } catch {
+            return null;
+          }
+        })
+        .filter((t): t is Task => t !== null);
+      const r = incoming(code, { reader: "watch", member, myEmail, advance: true, tasks, hot: loadHotspots(code, tasks), tracked: () => trackedFiles(code) });
+      for (const e of [...r.events].reverse()) console.log(json ? JSON.stringify(e) : eventLine(e));
+      if (r.note && !json) console.log(r.note);
+      if (tick + 1 < maxTicks) await new Promise((res) => setTimeout(res, interval * 1000));
+    }
   },
 
   claim: () => {
