@@ -1,9 +1,12 @@
 // Commands for people (no agent needed): status, claim, done, dashboard,
 // why, changelog.
 
-import { getContext, getHandoffBrief, getChangelog, claimTask, updateTaskStatus, leaseExpired, explainLine } from "../mcp/tools.js";
+import { getContext, getHandoffBrief, getChangelog, claimTask, declareTask, updateTaskStatus, leaseExpired, explainLine } from "../mcp/tools.js";
 import { whyText } from "../why.js";
-import { args, flag, flags, startDir, type Command } from "./args.js";
+import { args, flag, flags, startDir, UsageError, type Command } from "./args.js";
+
+const ADD_USAGE = 'Usage: teamhub add "<title>" --scope <path> [--scope <path> ...] [--depends-on <id>] [--interface-file <path>] [--claim] [--json]';
+const RELEASE_USAGE = 'Usage: teamhub release <taskId> --reason "<why you are giving it back>" [--json]';
 
 export const peopleCommands: Record<string, Command> = {
   status: () => {
@@ -25,6 +28,55 @@ export const peopleCommands: Record<string, Command> = {
     for (const t of brief.recentlyDone) console.log(`  ${t.id}  ${t.title}  - ${t.owner}: ${t.completion?.whatWasBuilt ?? ""}`);
     if (brief.syncMessage) console.log(`\n(${brief.syncMessage})`);
     if (brief.legacyNotice) console.log(`\n${brief.legacyNotice}`);
+  },
+
+  // Create a task without an agent, with the same overlap warnings agents get.
+  add: () => {
+    const title = args[1];
+    const scope = flags("--scope");
+    if (!title || title.startsWith("--") || !title.trim() || scope.length === 0) throw new UsageError(ADD_USAGE);
+    const r = declareTask(startDir(), {
+      title,
+      scope,
+      agent: "teamhub-cli",
+      memberName: flag("--as"),
+      dependsOn: flags("--depends-on"),
+      interfaceFiles: flags("--interface-file"),
+    });
+    let claimed = false;
+    let claimError: string | undefined;
+    if (args.includes("--claim")) {
+      try {
+        claimTask(startDir(), { taskId: r.task.id, agent: "teamhub-cli", memberName: flag("--as") });
+        claimed = true;
+      } catch (e) {
+        claimError = e instanceof Error ? e.message : String(e);
+      }
+    }
+    if (args.includes("--json")) {
+      console.log(JSON.stringify({ task: r.task, conflicts: r.conflicts, importLinked: r.importLinked, hotspots: r.hotspots, claimed, ...(claimError ? { claimError } : {}) }, null, 2));
+      return claimError ? 1 : 0;
+    }
+    console.log(`Added ${r.task.id} "${r.task.title}"${claimed ? " and claimed it" : ""}.`);
+    for (const t of r.conflicts) console.log(`  overlaps: ${t.id} "${t.title}" (${t.owner ?? "unclaimed"}, ${t.status}) on ${t.scope.join(", ")}`);
+    for (const l of r.importLinked) console.log(`  linked by imports: ${l.taskId} "${l.title}" (${l.links.map((x) => `${x.from} imports ${x.to}`).join("; ")})`);
+    for (const hs of r.hotspots) console.log(`  hotspot: ${hs.path} (${hs.source}), also in ${hs.otherActiveTasks.map((t) => t.taskId).join(", ")}`);
+    if (r.hotspotNote) console.log(`  ${r.hotspotNote}`);
+    if (r.unknownDependencies?.length) console.log(`  unknown dependencies: ${r.unknownDependencies.join(", ")}`);
+    if (claimError) console.error(`Not claimed: ${claimError}`);
+    if (r.pushNotice) console.log(r.pushNotice);
+    return claimError ? 1 : 0;
+  },
+
+  // Give a task back (abandon): the transition rules decide who may.
+  release: () => {
+    const taskId = args[1];
+    const reason = flag("--reason");
+    if (!taskId || taskId.startsWith("--") || !reason?.trim()) throw new UsageError(RELEASE_USAGE);
+    const t = updateTaskStatus(startDir(), { taskId, status: "abandoned", abandonReason: reason, agent: "teamhub-cli", memberName: flag("--as") });
+    if (args.includes("--json")) console.log(JSON.stringify({ taskId: t.id, status: t.status }, null, 2));
+    else console.log(`Released ${t.id} "${t.title}". Anyone can claim it now.`);
+    if (t.pushNotice && !args.includes("--json")) console.log(t.pushNotice);
   },
 
   claim: () => {

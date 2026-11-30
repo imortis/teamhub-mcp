@@ -159,16 +159,27 @@ export function checkFileCommitStatus(repoRoot: string, filePath: string): FileC
  * `windowSeconds`? Hub-branch commits are excluded: they are teamhub's own
  * records, not teammates editing code.
  */
+export interface RecentCommit {
+  author: string;
+  when: string;
+  subject: string;
+  hash: string;
+  email: string;
+  /** Changed paths, only when `withFiles` was asked for. */
+  files?: string[];
+}
+
 export function recentCommitters(
   repoRoot: string,
-  opts: { paths?: string[]; windowSeconds?: number; excludeAuthor?: string } = {}
-): { author: string; when: string; subject: string }[] {
+  opts: { paths?: string[]; windowSeconds?: number; excludeAuthor?: string; excludeAuthors?: string[]; excludeEmails?: string[]; withFiles?: boolean } = {}
+): RecentCommit[] {
   const since = new Date(Date.now() - (opts.windowSeconds ?? 300) * 1000).toISOString();
   const b = hubBranch();
   const args = [
     "log",
     `--since=${since}`,
-    "--format=%an|%aI|%s",
+    "--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%s",
+    ...(opts.withFiles ? ["--name-only"] : []),
     // --exclude applies to the next --branches/--remotes and is matched
     // without the refs/heads/ or refs/remotes/ prefix. refs/hub-pending/ is
     // never included: it isn't under branches, remotes or tags.
@@ -183,14 +194,23 @@ export function recentCommitters(
 
   const res = git(repoRoot, args);
   if (!res.ok || !res.stdout) return [];
-  return res.stdout
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const [author, when, ...rest] = line.split("|");
-      return { author, when, subject: rest.join("|") };
-    })
-    .filter((c) => !opts.excludeAuthor || c.author !== opts.excludeAuthor);
+  const authors = new Set([...(opts.excludeAuthors ?? []), ...(opts.excludeAuthor ? [opts.excludeAuthor] : [])]);
+  const emails = new Set((opts.excludeEmails ?? []).map((e) => e.toLowerCase()));
+  return parseCommitRecords(res.stdout, !!opts.withFiles).filter((c) => !authors.has(c.author) && !emails.has(c.email.toLowerCase()));
+}
+
+/** Parses `--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%s` (optionally with --name-only) output. */
+export function parseCommitRecords(out: string, withFiles: boolean): RecentCommit[] {
+  return out
+    .split("\x1e")
+    .filter((r) => r.trim())
+    .map((rec) => {
+      const [head, ...rest] = rec.split("\n");
+      const [hash, author, email, when, subject] = head.split("\x1f");
+      const c: RecentCommit = { author, when, subject: subject ?? "", hash, email: email ?? "" };
+      if (withFiles) c.files = rest.map((l) => l.trim()).filter(Boolean);
+      return c;
+    });
 }
 
 /**
@@ -354,7 +374,14 @@ export function getRemoteUrl(repoRoot: string): string | null {
   return res.ok && res.stdout ? res.stdout : null;
 }
 
+/**
+ * Who "me" is on every path (MCP, CLI, hooks): repo-local git config
+ * `teamhub.member` first, then git user.name, then the OS user. An MCP
+ * memberName still overrides this per call.
+ */
 export function getMemberName(repoRoot: string): string {
+  const member = git(repoRoot, ["config", "teamhub.member"]);
+  if (member.ok && member.stdout) return member.stdout;
   const cfg = git(repoRoot, ["config", "user.name"]);
   if (cfg.ok && cfg.stdout) return cfg.stdout;
   return userInfo().username;
@@ -397,9 +424,13 @@ function codeRefspecs(repoRoot: string): string[] {
  * refs that recentCommitters reads, so teammates' pushes show up. The
  * user's branch is never merged by teamhub.
  */
-export function refreshCodeRefs(repoRoot: string, timeoutMs = 20_000): { ok: boolean; message?: string } {
+/** Every branch on origin, hub included: the broad fetch watch and the session brief use. */
+export function allBranchRefspecs(): string[] {
+  return ["+refs/heads/*:refs/remotes/origin/*"];
+}
+
+export function refreshCodeRefs(repoRoot: string, timeoutMs = 20_000, specs: string[] = codeRefspecs(repoRoot)): { ok: boolean; message?: string } {
   if (!hasRemote(repoRoot)) return { ok: false, message: "no git remote configured - reading local state only" };
-  const specs = codeRefspecs(repoRoot);
   const res = git(repoRoot, ["fetch", "--no-tags", "--quiet", "origin", ...specs], { timeout: timeoutMs });
   if (res.ok) return { ok: true };
   // One missing ref fails the whole fetch: retry ref by ref.
@@ -809,7 +840,7 @@ function rememberActivityCommit(hubRoot: string, sha: string, paths: string[], m
 }
 
 /** true = squashed and pushed; false = tried and rolled back (re-run the mutation); null = not applicable. */
-function trySquashActivity(codeRoot: string, hubRoot: string, paths: string[], message: string): boolean | null {
+function trySquashActivity(codeRoot: string, hubRoot: string, paths: string[], message: string, author?: string): boolean | null {
   const windowSecs = Number(process.env.HUB_SQUASH_WINDOW_SECS ?? 600);
   if (!(windowSecs > 0) || !activityOnly(paths)) return null;
   const prev = lastActivityCommit.get(hubRoot);
@@ -825,7 +856,7 @@ function trySquashActivity(codeRoot: string, hubRoot: string, paths: string[], m
   const count = prev.count + 1;
   const combined = `${prev.firstMessage} (+${count - 1} more activity)`;
   git(hubRoot, ["reset", "--quiet", "--soft", "HEAD~1"]);
-  const commit = git(hubRoot, ["commit", "--quiet", "--no-verify", "-m", combined]);
+  const commit = git(hubRoot, ["commit", "--quiet", "--no-verify", ...(author ? [`--author=${author}`] : []), "-m", combined]);
   if (commit.ok) {
     const push = git(hubRoot, ["push", "--no-verify", "--quiet", `--force-with-lease=refs/heads/${b}:${prev.sha}`, "origin", `HEAD:refs/heads/${b}`], { timeout: 30_000 });
     if (push.ok) {
@@ -845,14 +876,14 @@ export interface HubMutation<T> {
   (): { paths: string[]; message: string; body?: string; result: T };
 }
 
-function commitHub(hubRoot: string, paths: string[], message: string, body?: string): string | null {
+function commitHub(hubRoot: string, paths: string[], message: string, body?: string, author?: string): string | null {
   assertSingleLineField("commit message", message);
   assertHubWorktree(hubRoot);
   const add = git(hubRoot, ["add", "--", ...paths]);
   if (!add.ok) throw new Error(`git add failed: ${add.stderr}`);
   const status = git(hubRoot, ["status", "--porcelain", "--", ...paths]);
   if (!status.stdout) return null;
-  const args = ["commit", "--quiet", "--no-verify", "--only", "-m", message];
+  const args = ["commit", "--quiet", "--no-verify", "--only", ...(author ? [`--author=${author}`] : []), "-m", message];
   if (body) args.push("-m", body);
   args.push("--", ...paths);
   const commit = git(hubRoot, args);
@@ -872,7 +903,24 @@ function commitHub(hubRoot: string, paths: string[], message: string, body?: str
  * other failure, or 3 failed rounds, keeps the commit locally and reports
  * it; the next read or write pushes it.
  */
-export function hubWrite<T>(codeRoot: string, hubRoot: string, mutate: HubMutation<T>): { result: T } & HubWriteResult {
+/**
+ * The git author for a hub commit made on behalf of `member`: the member's
+ * name with the clone's email, so `git log hub` names who acted even when
+ * an agent passes a memberName that differs from git user.name. Angle
+ * brackets would break the "Name <email>" form, so they are dropped. No
+ * author override without an email (git's own identity applies then).
+ */
+export function hubAuthor(codeRoot: string, member: string): string | undefined {
+  const email = git(codeRoot, ["config", "user.email"]).stdout;
+  const name = member.replace(/[<>]/g, "").trim();
+  return email && name ? `${name} <${email.replace(/[<>]/g, "")}>` : undefined;
+}
+
+export function hubWrite<T>(codeRoot: string, hubRoot: string, mutate: HubMutation<T>): { result: T } & HubWriteResult;
+export function hubWrite<T>(codeRoot: string, hubRoot: string, opts: { author?: string }, mutate: HubMutation<T>): { result: T } & HubWriteResult;
+export function hubWrite<T>(codeRoot: string, hubRoot: string, a: HubMutation<T> | { author?: string }, b?: HubMutation<T>): { result: T } & HubWriteResult {
+  const mutate = (typeof a === "function" ? a : b) as HubMutation<T>;
+  const author = typeof a === "function" ? undefined : a.author ? hubAuthor(codeRoot, a.author) : undefined;
   assertHubWorktree(hubRoot);
   return withHubLock(codeRoot, () => {
     const notes: string[] = [];
@@ -880,12 +928,12 @@ export function hubWrite<T>(codeRoot: string, hubRoot: string, mutate: HubMutati
     if (pre.message && /were not applied/.test(pre.message)) notes.push(pre.message);
     let { paths, message, body, result } = mutate();
     if (paths.length && hasRemote(codeRoot)) {
-      const squashed = trySquashActivity(codeRoot, hubRoot, paths, message);
+      const squashed = trySquashActivity(codeRoot, hubRoot, paths, message, author);
       if (squashed) return { result, pushed: true, pending: 0, ...(notes.length ? { message: notes.join(" ") } : {}) };
       // A failed squash reset the worktree: write the records again.
       if (squashed === false) ({ paths, message, body, result } = mutate());
     }
-    let sha = paths.length ? commitHub(hubRoot, paths, message, body) : null;
+    let sha = paths.length ? commitHub(hubRoot, paths, message, body, author) : null;
     if (!sha) return { result, pushed: false, pending: pendingHubCommits(hubRoot) };
     if (!hasRemote(codeRoot)) return { result, pushed: false, pending: 0 };
     rememberActivityCommit(hubRoot, sha, paths, message);
@@ -925,7 +973,7 @@ export function hubWrite<T>(codeRoot: string, hubRoot: string, mutate: HubMutati
         git(hubRoot, ["reset", "--quiet", "--hard", remoteRef]);
       }
       ({ paths, message, body, result } = mutate());
-      sha = paths.length ? commitHub(hubRoot, paths, message, body) : null;
+      sha = paths.length ? commitHub(hubRoot, paths, message, body, author) : null;
       if (!sha) return { result, pushed: false, pending: pendingHubCommits(hubRoot), ...(notes.length ? { message: notes.join(" ") } : {}) };
     }
     const pending = pendingHubCommits(hubRoot);
@@ -983,16 +1031,55 @@ export function listBranchRefs(codeRoot: string): { ref: string; name: string }[
  * fetched, else the local branch) with `git show`. Used by the pre-edit
  * hook path, which must never create or modify the worktree.
  */
-export function readHubFilesFromRef(codeRoot: string, dirPrefix: string): { path: string; content: string }[] {
+/** The hub ref readers use: origin's copy when present, else the local branch. */
+export function hubReadRef(codeRoot: string): string | null {
   const b = hubBranch();
-  const ref = refExists(codeRoot, `refs/remotes/origin/${b}`) ? `refs/remotes/origin/${b}` : refExists(codeRoot, `refs/heads/${b}`) ? `refs/heads/${b}` : null;
+  return refExists(codeRoot, `refs/remotes/origin/${b}`) ? `refs/remotes/origin/${b}` : refExists(codeRoot, `refs/heads/${b}`) ? `refs/heads/${b}` : null;
+}
+
+/**
+ * Many blobs in one `git cat-file --batch` process instead of one
+ * `git show` each (about 35 ms per spawn on Windows, which a pre-edit hook
+ * reading every task can't afford). Returns null when the batch output is
+ * unusable (git failed, or fewer objects parsed than requested) so callers
+ * fall back to per-file reads. A missing object maps to null content.
+ */
+export function batchReadBlobs(codeRoot: string, specs: string[]): (string | null)[] | null {
+  if (specs.length === 0) return [];
+  if (process.env.TEAMHUB_TEST_BREAK_BATCH === "1") return null;
+  const res = spawnSync("git", ["cat-file", "--batch"], { cwd: codeRoot, input: specs.join("\n") + "\n", maxBuffer: 256 * 1024 * 1024 });
+  if (res.status !== 0 || !res.stdout) return null;
+  const buf: Buffer = res.stdout as Buffer;
+  const out: (string | null)[] = [];
+  let pos = 0;
+  while (pos < buf.length && out.length < specs.length) {
+    const nl = buf.indexOf(10, pos);
+    if (nl < 0) return null;
+    const header = buf.toString("utf8", pos, nl);
+    pos = nl + 1;
+    if (header.endsWith(" missing") || header.endsWith(" ambiguous")) {
+      out.push(null);
+      continue;
+    }
+    const m = /^[0-9a-f]+ (\w+) (\d+)$/.exec(header);
+    if (!m) return null;
+    const size = Number(m[2]);
+    if (pos + size > buf.length) return null;
+    out.push(m[1] === "blob" ? buf.toString("utf8", pos, pos + size) : null);
+    pos += size + 1; // content is followed by a newline
+  }
+  return out.length === specs.length ? out : null;
+}
+
+export function readHubFilesFromRef(codeRoot: string, dirPrefix: string, atRef?: string): { path: string; content: string }[] {
+  const ref = atRef ?? hubReadRef(codeRoot);
   if (!ref) return [];
   const ls = gitRaw(codeRoot, ["ls-tree", "-r", "-z", "--name-only", ref, "--", dirPrefix]);
   if (!ls.ok) return [];
-  return ls.stdout
-    .split("\0")
-    .filter((p) => p && p.endsWith(".json"))
-    .map((p) => ({ path: p, content: gitRaw(codeRoot, ["show", `${ref}:${p}`]).stdout }));
+  const paths = ls.stdout.split("\0").filter((p) => p && p.endsWith(".json"));
+  const blobs = batchReadBlobs(codeRoot, paths.map((p) => `${ref}:${p}`));
+  if (blobs) return paths.map((p, i) => ({ path: p, content: blobs[i] ?? "" }));
+  return paths.map((p) => ({ path: p, content: gitRaw(codeRoot, ["show", `${ref}:${p}`]).stdout }));
 }
 
 /* ------------------------------------------------------------------ *

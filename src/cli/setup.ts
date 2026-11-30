@@ -15,7 +15,12 @@ Setup
 
 For people (no agent needed)
   teamhub status [--json]                  what's in progress, up for grabs, done
+  teamhub add "<title>" --scope <path> [--scope <path> ...] [--depends-on <id>]
+              [--interface-file <path>] [--claim] [--json]
+                                           create a task (warns about overlaps)
   teamhub claim <taskId>                   take a task
+  teamhub release <taskId> --reason "<why>" [--json]
+                                           give a task back
   teamhub done <taskId> --built "<what>" (--file <path> ... | --no-files)
                [--decision "<choice> :: <why>"] ...
   teamhub changelog [--since 7d|12h|2w|YYYY-MM-DD] [--json]

@@ -34,6 +34,7 @@ import { takeCorruptReport } from "../store/read.js";
 import { writeBoard } from "../store/board.js";
 import { importLinkedTasks, type ImportLink } from "../imports.js";
 import { matchesGlob, normalizePath } from "../scope.js";
+import { loadHotspots, classifyOverlap } from "../hotspots.js";
 import { why, type WhyResult } from "../why.js";
 import { GithubClient, parseGithubRemote, pathsFromBody, resolveGithubAuth, trustedAuthor, type Fetcher, type GhRunner } from "../github.js";
 import { changelogMarkdown as completionMarkdown } from "../intent.js";
@@ -213,6 +214,9 @@ export function declareTask(
 ): {
   task: Task;
   conflicts: Task[];
+  /** Overlaps that meet only on hotspot files (see src/hotspots.ts). */
+  hotspots: { path: string; source: "learned" | "declared"; otherActiveTasks: { taskId: string; owner: string | null }[] }[];
+  hotspotNote?: string;
   importLinked: ImportLink[];
   importNote?: string;
   recentActivityNearby: { author: string; when: string; subject: string }[];
@@ -227,8 +231,29 @@ export function declareTask(
   assertSingleLineField("title", input.title);
   requireHub(h);
 
-  const active = listTasks(h.hub).filter((t) => ACTIVE_STATUSES.includes(t.status));
-  const conflicts = active.filter((t) => overlappingScope(t.scope, input.scope).length > 0);
+  const allTasks = listTasks(h.hub);
+  const active = allTasks.filter((t) => ACTIVE_STATUSES.includes(t.status));
+  const overlappingTasks = active.filter((t) => overlappingScope(t.scope, input.scope).length > 0);
+  // Overlaps that meet only on hotspots (through a dir or glob on both
+  // sides) are reported apart from conflicts, with softer advice (D11, D25).
+  const hot = loadHotspots(h.code, allTasks);
+  const tracked = overlappingTasks.length && hot.list.length ? trackedFiles(h.code) : [];
+  const conflicts: Task[] = [];
+  const hotspotMap = new Map<string, { path: string; source: "learned" | "declared"; otherActiveTasks: { taskId: string; owner: string | null }[] }>();
+  for (const t of overlappingTasks) {
+    const c = hot.list.length ? classifyOverlap(input.scope, t.scope, hot, tracked) : { kind: "conflict" as const, shared: [] };
+    if (c.kind !== "hotspot") {
+      conflicts.push(t);
+      continue;
+    }
+    for (const p of c.shared) {
+      const source = hot.list.find((x) => x.path === p)?.source ?? "declared";
+      const entry = hotspotMap.get(p) ?? { path: p, source, otherActiveTasks: [] };
+      entry.otherActiveTasks.push({ taskId: t.id, owner: t.owner });
+      hotspotMap.set(p, entry);
+    }
+  }
+  const hotspots = [...hotspotMap.values()];
   // Runs after scope overlap: tasks whose files import (or are imported by)
   // this scope's files, which overlap detection can't see.
   const conflictIds = new Set(conflicts.map((t) => t.id));
@@ -254,7 +279,7 @@ export function declareTask(
     createdAt: now(),
     updatedAt: now(),
   };
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const path = writeTask(h.hub, task);
     return { paths: [relativeToRepo(h.hub, path), ...board(h)], message: `hub: declare task "${task.title}" (${byline(member, input.agent)})`, result: task };
   });
@@ -262,6 +287,10 @@ export function declareTask(
   return {
     task,
     conflicts,
+    hotspots,
+    ...(hotspots.length
+      ? { hotspotNote: "These files are shared hotspots that most tasks touch. Not a conflict: keep your edits to them small and append-only, and commit and push them soon so teammates rebase onto them early." }
+      : {}),
     recentActivityNearby,
     importLinked: imports.importLinked,
     ...(imports.note ? { importNote: imports.note } : {}),
@@ -301,7 +330,7 @@ export function claimTask(
 
   // Validated inside the mutation, so a re-run after a lost push race
   // re-checks against the teammate's fresh record instead of overwriting it.
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const existing = getTask(h.hub, input.taskId);
     if (!existing) throw new HubConflict(`No task ${input.taskId} on the hub branch.`);
     if (existing.status === "done") {
@@ -436,7 +465,7 @@ export function updateTaskStatus(
   const member = actor(h.code, input.memberName);
   requireHub(h);
 
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const existing = getTask(h.hub, input.taskId);
     if (!existing) throw new HubConflict(`No task ${input.taskId} on the hub branch.`);
     assertTransition(existing, member, input.status, input.completion, input.abandonReason);
@@ -506,7 +535,7 @@ export function logActivity(
     files: input.files ?? [],
     createdAt: now(),
   };
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const path = writeActivity(h.hub, event);
     return { paths: [relativeToRepo(h.hub, path)], message: `hub: ${byline(member, input.agent)} activity - ${input.kind}`, result: event };
   });
@@ -534,7 +563,7 @@ export function recordFileNote(
     anchor: { path: input.filePath, commitHash: currentCommit(h.code) },
     createdAt: now(),
   };
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const path = writeFileNote(h.hub, note);
     return { paths: [relativeToRepo(h.hub, path)], message: `hub: ${byline(member, input.agent)} note on ${input.filePath}`, result: note };
   });
@@ -699,7 +728,7 @@ export function updatePlan(cwd: string, input: { memberName?: string; doc: PlanD
   const rel = relativeToRepo(h.hub, abs);
   const read = () => (existsSync(abs) ? readFileSync(abs, "utf8") : null);
   const seen = read();
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     // Prose can't be merged safely: if the doc changed on origin since this
     // clone last saw it (hubWrite syncs first), or a teammate's version won
     // the push race, say who instead of overwriting their edit.
@@ -951,7 +980,7 @@ export async function importIssues(
     candidates.push({ n, title: title.slice(0, 200), url: String(it.html_url ?? ""), scope: pathsFromBody(it.body, tracked) });
   }
 
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     // Re-checked on every run of the mutation: after a rejected push this
     // sees the teammate's concurrent import and skips what they wrote.
     const imported: ImportIssuesResult["imported"] = [];
@@ -1040,7 +1069,7 @@ export async function syncClosedIssues(cwd: string, deps: { fetcher?: Fetcher; g
   const member = actor(h.code);
   const client = githubFor(h, deps);
   const states = await closedIssueStates(h, client);
-  const w = hubWrite(h.code, h.hub, () => {
+  const w = hubWrite(h.code, h.hub, { author: member }, () => {
     const abandoned: ImportIssuesResult["abandoned"] = [];
     const ownerWarnings: ImportIssuesResult["ownerWarnings"] = [];
     const paths = applyClosedIssues(h, states, abandoned, ownerWarnings);
