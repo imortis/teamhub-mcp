@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Google Antigravity PreInvocation hook - fires before each model call.
 // Pure Node, no bash dependency.
 //

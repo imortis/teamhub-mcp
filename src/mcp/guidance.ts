@@ -186,8 +186,17 @@ export function afterHandoffBrief(brief: {
   recentlyDone: Task[];
   requirements: string;
   design: string;
+  incoming?: { kind: string; member: string; title?: string; taskId?: string; hotspotOnly?: boolean }[];
 }): string {
   const parts: string[] = [];
+
+  const incoming = brief.incoming ?? [];
+  if (incoming.length > 0) {
+    const real = incoming.filter((e) => !e.hotspotOnly);
+    parts.push(
+      `SINCE YOU LAST LOOKED, ${incoming.length} change(s) by others touch your work (see incoming)${real.length ? `, e.g. ${real[0].member} ${real[0].kind} ${real[0].title ?? real[0].taskId ?? ""}`.trim() : ""}. Re-read the affected files and tell the user before continuing; coordinate instead of overwriting. Entries marked hotspotOnly are shared files: keep your edits there small.`
+    );
+  }
 
   const startable = brief.activeTasks.filter((t) => t.blockedBy.length === 0 && !t.owner);
   const owned = brief.activeTasks.filter((t) => t.owner);

@@ -1,3 +1,4 @@
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Reads this clone's local copy of the hub tasks (the private hub worktree
 // inside the git common dir). No network and no teamhub process: hooks
 // that run on every commit or every stop must be instant.

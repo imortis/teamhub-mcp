@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Google Antigravity PreToolUse hook - fires before a file-editing tool
 // runs. Pure Node, no bash dependency.
 //
@@ -80,7 +81,19 @@ try {
   process.exit(0);
 }
 
-const others = result.recentCommitters ?? [];
+// 2.3+: a teammate's active task covering this file is worth asking about
+// too, not just a recent commit. `display` is the package's own wording.
+if ((result.activeOverlaps ?? []).length > 0 && result.display) {
+  console.log(
+    JSON.stringify({
+      decision: "ask",
+      reason: `teamhub: before editing ${filePath}:\n${result.display}\nRe-read the file from disk and coordinate, or confirm this is intended.`,
+    })
+  );
+  process.exit(0);
+}
+
+const others = (result.recentCommitters ?? []).filter((c) => c.author !== "teamhub");
 if (others.length === 0) process.exit(0);
 
 const who = others.map((c) => `${c.author} (${c.when}): ${c.subject}`).join("; ");

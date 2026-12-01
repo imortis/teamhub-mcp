@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Cursor hook (session-start equivalent). Pure Node - no bash dependency.
 //
 // Cursor's hooks config format is newer and evolving - check

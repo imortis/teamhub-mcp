@@ -1990,15 +1990,22 @@ async function testIntentAndReach() {
   }
 }
 
-await testServer();
-await testTrustPatch();
-await testIntentMemory();
-await testHubBranch();
-await testSetupAndVisibility();
-await testIntentAndReach();
-await testAntigravityHooks();
-await testClaudeCodeHookInjection();
-await testInit();
+// TEAMHUB_TEST_ONLY=wave1 runs just the newest suite while iterating.
+if (process.env.TEAMHUB_TEST_ONLY !== "wave1") {
+  await testServer();
+  await testTrustPatch();
+  await testIntentMemory();
+  await testHubBranch();
+  await testSetupAndVisibility();
+  await testIntentAndReach();
+  await testAntigravityHooks();
+  await testClaudeCodeHookInjection();
+  await testInit();
+}
+{
+  const { testWave1 } = await import("./wave1.mjs");
+  await testWave1({ check, git, makeRepo, cloneAs, cleanup, cli, commitFile, patchTask, goOffline, goOnline, pkgRoot, runHook });
+}
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {

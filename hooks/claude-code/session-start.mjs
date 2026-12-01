@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Claude Code SessionStart hook. Pure Node - no bash dependency.
 //
 // Register in .claude/settings.json:

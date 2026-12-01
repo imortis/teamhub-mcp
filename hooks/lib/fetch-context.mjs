@@ -1,3 +1,4 @@
+// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
 // Shared helper: returns the current shared-team HANDOFF BRIEF as a
 // plain-text block for injecting into an agent's context window, or null if
 // unavailable. Pure Node (no bash/Git-Bash/WSL dependency) so this works

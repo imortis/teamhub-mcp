@@ -1,6 +1,6 @@
 {
   "name": "teamhub",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Shared git-native context for teams where everyone uses their own AI coding agent: plan, tasks, decisions and file notes on a hub branch, with session-start context, an edit gate and a close-the-task nudge.",
   "author": {
     "name": "imortis"
