@@ -101,7 +101,7 @@ if (!coordinated && now - lastNudge >= NUDGE_THROTTLE_MS) {
   emit([
     "hub-server: you have not called any team coordination tool in this repo yet. " +
       "This repo is shared with teammates who each use their own AI coding agent - they cannot see this session, " +
-      "and .hub/ in this repo is the only thing carrying context between you. " +
+      "and this repo's hub branch is the only thing carrying context between you. " +
       "Call get_handoff_brief before editing any file, then claim_task (or declare_task then claim_task) for the work you are about to do. " +
       "Skipping this is how two people's agents build the same thing twice, or overwrite each other.",
   ]);

@@ -48,8 +48,19 @@ export function afterGetContext(tasks: Task[]): string {
   return `Everything declared is already owned. Call declare_task for whatever you are about to build, then claim_task on it.`;
 }
 
-export function afterDeclareTask(task: Task, conflicts: Task[], nearby: unknown[], unknownDeps?: string[]): string {
+export function afterDeclareTask(
+  task: Task,
+  conflicts: Task[],
+  nearby: unknown[],
+  unknownDeps?: string[],
+  importLinked?: { taskId: string; title: string; links: { from: string; to: string }[] }[]
+): string {
   const parts: string[] = [];
+  if (importLinked && importLinked.length > 0) {
+    parts.push(
+      `IMPORT LINK: ${importLinked.map((l) => `${l.taskId} ("${l.title}") via ${l.links[0].from} -> ${l.links[0].to}`).join(", ")}. No file overlaps, but these files import each other, so a change on either side can break the other. Coordinate on the shared interface before editing.`
+    );
+  }
   if (conflicts.length > 0) {
     parts.push(
       `CONFLICT: ${conflicts.map(describe).join(", ")} already cover overlapping files. Read them before continuing - if a teammate is doing this, do not duplicate it.`
@@ -75,12 +86,23 @@ export function afterClaimTask(task: Task, blockedBy: BlockedBy[] | undefined, n
     parts.push(`Someone else committed to this scope in the last 10 minutes (see recentActivityNearby) - check you are not about to redo or overwrite it.`);
   }
   parts.push(
-    `You own ${task.id} and its base commit is recorded. Now: edit the files. When you believe you are finished, call get_diff_for_task with taskId "${task.id}" FIRST, then update_task_status with status "done" and a completion written from that diff.`
+    `You own ${task.id} and its base commit is recorded. Add the trailer "Teamhub-Task: ${task.id}" to the commits you make for it (the commit-msg hook does this when it is your only claimed task), so teamhub why can link the code back to this task later. Now: edit the files. When you believe you are finished, call get_diff_for_task with taskId "${task.id}" FIRST, then update_task_status with status "done" and a completion written from that diff.`
   );
   return parts.join(" ");
 }
 
-export function afterUpdateStatus(task: Task, uncommitted: string[] | undefined): string {
+function contractNote(warnings?: { taskId: string; title: string; files: string[]; activeDependents: { taskId: string; owner: string | null }[] }[]): string | null {
+  if (!warnings || warnings.length === 0) return null;
+  return `CONTRACT: your changes touch the declared interface of ${warnings
+    .map((w) => `${w.taskId} ("${w.title}": ${w.files.join(", ")})`)
+    .join("; ")}, and active tasks depend on it (${warnings
+    .flatMap((w) => w.activeDependents.map((d) => `${d.taskId}${d.owner ? ` owned by ${d.owner}` : ""}`))
+    .join(", ")}). Tell those owners what changed (log_activity kind "pivoted", or a decision in your completion) before they build against the old shape.`;
+}
+
+export function afterUpdateStatus(task: Task, uncommitted: string[] | undefined, contracts?: Parameters<typeof contractNote>[0]): string {
+  const c = contractNote(contracts);
+  if (c && task.status === "done") return `${c} ${afterUpdateStatus(task, uncommitted)}`;
   if (uncommitted && uncommitted.length > 0) {
     return `DO NOT tell the user this is done yet. The files you listed are not committed and pushed, so teammates will pull this task marked "done" and find none of the code. Commit and push them for real, then say it is finished.`;
   }
@@ -124,7 +146,9 @@ export function afterGetFileHistory(notes: { anchorStatus: string }[], filePath:
   return `All notes verified against the current file. Safe to rely on them.`;
 }
 
-export function afterGetDiff(taskId: string, fileCount: number, hasBase: boolean): string {
+export function afterGetDiff(taskId: string, fileCount: number, hasBase: boolean, contracts?: Parameters<typeof contractNote>[0]): string {
+  const c = contractNote(contracts);
+  if (c) return `${c} ${afterGetDiff(taskId, fileCount, hasBase)}`;
   if (!hasBase) {
     return `No base commit, so there is nothing to diff against. Claim the task first (claim_task records the base), or write the completion from what you can verify in the repo right now.`;
   }
@@ -133,7 +157,7 @@ export function afterGetDiff(taskId: string, fileCount: number, hasBase: boolean
 
 export function afterGetTaskHistory(count: number): string {
   return count === 0
-    ? `No recorded history - this task has not been committed to .hub/ yet.`
+    ? `No recorded history - this task has not been committed to the hub branch yet.`
     : `This is how the task actually got to its current state. If it was abandoned and reclaimed, read the abandon reason before repeating the approach that was dropped.`;
 }
 
@@ -183,4 +207,19 @@ export function afterHandoffBrief(brief: {
     `Tell the user in one line what the team has already done (from recentlyDone) so they do not re-explain it. Do not re-implement anything listed there.`
   );
   return parts.join(" ");
+}
+
+export function afterSearchDecisions(count: number, query: string): string {
+  if (count === 0) {
+    return `Nothing recorded matches "${query}". This question has not been settled by a teammate yet: if you decide it, record the decision in your task completion so the next search finds it.`;
+  }
+  return `${count} recorded decision(s) or note(s) match. Follow a settled decision unless something has changed; if you overturn one, say why in your completion's decisions so the record stays honest. Notes with anchorStatus "changed" may be out of date: re-read the file.`;
+}
+
+export function afterExplainLine(r: { lines?: { state: string }[]; commits?: { state: string }[] }): string {
+  const states = [...(r.lines ?? []), ...(r.commits ?? [])].map((x) => x.state);
+  if (states.length && states.every((s) => s === "unknown" || s === "uncommitted")) {
+    return `No teamhub record explains this code. Read it and its git log before changing it; if you decide something about it, record the decision in your task completion (and a file note) so the next reader has an answer.`;
+  }
+  return `These are the recorded reasons behind this code. Respect a decision unless something has changed; if you overturn one, say why in your completion's decisions. "heuristic" matches are inferred from author, files and dates - treat them as likely, not certain.`;
 }

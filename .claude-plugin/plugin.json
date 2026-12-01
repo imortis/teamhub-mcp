@@ -1,0 +1,59 @@
+{
+  "name": "teamhub",
+  "version": "2.2.0",
+  "description": "Shared git-native context for teams where everyone uses their own AI coding agent: plan, tasks, decisions and file notes on a hub branch, with session-start context, an edit gate and a close-the-task nudge.",
+  "author": {
+    "name": "imortis"
+  },
+  "homepage": "https://github.com/imortis/teamhub-mcp",
+  "repository": "https://github.com/imortis/teamhub-mcp",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "team",
+    "coordination",
+    "git"
+  ],
+  "mcpServers": {
+    "hub": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "teamhub-mcp@2"
+      ]
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/claude-code/session-start.mjs\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/claude-code/pre-edit-check.mjs\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/claude-code/stop.mjs\""
+          }
+        ]
+      }
+    ]
+  }
+}

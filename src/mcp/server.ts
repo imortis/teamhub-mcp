@@ -7,6 +7,19 @@ import { resolveRepoRoot, resolveUrlToLocalPath } from "./repo-resolver.js";
 import { setCachedPath } from "./repo-cache.js";
 import { markSessionActive } from "./session-marker.js";
 import { findRepoRoot, getRemoteUrl } from "../git/repo.js";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** This package's version, reported in the MCP handshake. */
+export function packageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8"));
+    return String(pkg.version);
+  } catch {
+    return "0.0.0";
+  }
+}
 
 /**
  * Every tool operates on the project folder, resolved once per server
@@ -28,7 +41,7 @@ import { findRepoRoot, getRemoteUrl } from "../git/repo.js";
  *    actually decides whether the sequence gets followed.
  */
 export function buildMcpServer(): McpServer {
-  const server = new McpServer({ name: "hub-server", version: "0.2.0" });
+  const server = new McpServer({ name: "hub-server", version: packageVersion() });
 
   let resolvedDir: string | null = null;
   const cwd = async () => {
@@ -135,7 +148,7 @@ export function buildMcpServer(): McpServer {
     {
       title: "Get shared team context",
       description:
-        "Returns the current shared plan from .hub/ in this repo: all tasks (status/owner/declared interface) and recent teammate activity. Pulls the latest from git first. No prerequisites. Narrower than get_handoff_brief, which is the right call when joining a session or picking up someone else's work - this one is for a quick re-check of the task list mid-session.",
+        "Returns the current shared plan from the repo's hub branch: all tasks (status/owner/declared interface) and recent teammate activity. Pulls the latest from git first. No prerequisites. Narrower than get_handoff_brief, which is the right call when joining a session or picking up someone else's work - this one is for a quick re-check of the task list mid-session.",
       inputSchema: {},
     },
     async () => {
@@ -154,12 +167,16 @@ export function buildMcpServer(): McpServer {
     {
       title: "Declare a task",
       description:
-        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to .hub/tasks/. Returns `conflicts` (other declared tasks touching the same scope) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
+        "Records that a piece of work exists, so a teammate's agent can see it before starting the same thing. Requires nothing beforehand; required before editing files for work that isn't already a declared task. Leaves the task UNCLAIMED - owner is not set to you - so claim_task is the necessary follow-up if you're the one building it. Commits and pushes to the hub branch (never your code branch). Returns `conflicts` (other declared tasks whose scope overlaps, globs included), `importLinked` (tasks whose JS/TS files import, or are imported by, this scope's files - a collision file overlap can't see) and `recentActivityNearby` (real git commits touching this scope in the last 10 minutes, from anyone else - this catches a teammate who is mid-edit right now and never declared a task at all).",
       inputSchema: {
         memberName: z.string().optional().describe("Defaults to git config user.name."),
         title: z.string(),
-        scope: z.array(z.string()).describe("File paths, module names, or API routes this task will touch."),
+        scope: z.array(z.string()).describe("File paths, globs (src/auth/**), module names, or API routes this task will touch. Globs and directories match the files under them."),
         declaredInterface: z.string().optional().describe("e.g. 'POST /reconcile -> {status, exceptions[]}'."),
+        interfaceFiles: z
+          .array(z.string())
+          .optional()
+          .describe("Paths or globs that ARE this task's interface (e.g. 'src/api/types.ts'). When another task's work changes them while tasks depending on this one are active, get_diff_for_task and done warn with contractWarnings."),
         assumptions: z.string().optional(),
         dependsOn: z
           .array(z.string())
@@ -169,10 +186,10 @@ export function buildMcpServer(): McpServer {
           ),
       },
     },
-    async ({ memberName, title, scope, declaredInterface, assumptions, dependsOn }) => {
+    async ({ memberName, title, scope, declaredInterface, interfaceFiles, assumptions, dependsOn }) => {
       try {
-        const r = hub.declareTask(await cwd(), { memberName, agent: agentLabel(), title, scope, declaredInterface, assumptions, dependsOn });
-        return json(r, guide.afterDeclareTask(r.task, r.conflicts, r.recentActivityNearby, r.unknownDependencies));
+        const r = hub.declareTask(await cwd(), { memberName, agent: agentLabel(), title, scope, declaredInterface, interfaceFiles, assumptions, dependsOn });
+        return json(r, guide.afterDeclareTask(r.task, r.conflicts, r.recentActivityNearby, r.unknownDependencies, r.importLinked));
       } catch (err) {
         return errorResult(err);
       }
@@ -209,7 +226,7 @@ export function buildMcpServer(): McpServer {
     {
       title: "Update task status",
       description:
-        "Moves a task to a new status and, for 'done', stores the permanent design record teammates inherit. Requires a claimed task; for status 'done' it also requires a prior get_diff_for_task call, because `completion.filesChanged` must come from the real diff rather than recollection of a long session. `completion` uses a fixed shape rather than a prose summary - a structured record survives being read by a different model later, where prose gets reinterpreted: whatWasBuilt (1-3 sentences), decisions (each with decision/why/alternativesConsidered), filesChanged (each with path/purpose), knownLimitations, nextSteps. Status 'abandoned' with `abandonReason` is the correct call when changing direction without finishing - it makes the task reclaimable and shows the dead end honestly, where a task silently left 'in_progress' reads to everyone else as still being worked on. A response containing `uncommittedFileWarnings` means the listed code is not actually pushed and teammates will not see it.",
+        "Moves a task to a new status and, for 'done', stores the permanent design record teammates inherit. Requires a claimed task; for status 'done' it also requires a prior get_diff_for_task call, because `completion.filesChanged` must come from the real diff rather than recollection of a long session. `completion` uses a fixed shape rather than a prose summary - a structured record survives being read by a different model later, where prose gets reinterpreted: whatWasBuilt (1-3 sentences), decisions (each with decision/why/alternativesConsidered), filesChanged (each with path/purpose), knownLimitations, nextSteps. Status 'abandoned' with `abandonReason` is the correct call when changing direction without finishing - it makes the task reclaimable and shows the dead end honestly, where a task silently left 'in_progress' reads to everyone else as still being worked on. A response containing `uncommittedFileWarnings` means the listed code is not actually pushed and teammates will not see it. Enforced rules: only the task's owner can change a claimed or in-progress task; an unclaimed task must be claimed with claim_task before it can move to in_progress or done (anyone may abandon it with a reason); 'done' requires whatWasBuilt plus filesChanged (or noFileChanges: true); 'abandoned' requires abandonReason and releases the task; a done task is final except that its owner may resubmit a corrected completion. A `pushNotice` in the response means the record was saved locally but not pushed, because pushing would have published your own unpushed commits.",
       inputSchema: {
         memberName: z.string().optional(),
         taskId: z.string(),
@@ -219,18 +236,22 @@ export function buildMcpServer(): McpServer {
             whatWasBuilt: z.string(),
             decisions: z.array(decisionSchema).optional(),
             filesChanged: z.array(fileChangeSchema).optional(),
+            noFileChanges: z
+              .boolean()
+              .optional()
+              .describe("Set true only when the work genuinely changed no files in this repo (research, docs kept elsewhere); lets 'done' pass with an empty filesChanged."),
             knownLimitations: z.string().optional(),
             nextSteps: z.string().optional(),
           })
           .optional()
-          .describe("Required in practice when status is 'done'. Build filesChanged from get_diff_for_task output."),
-        abandonReason: z.string().optional().describe("Required in practice when status is 'abandoned' - why you stopped without finishing."),
+          .describe("Required when status is 'done'. Build filesChanged from get_diff_for_task output."),
+        abandonReason: z.string().optional().describe("Required when status is 'abandoned' - why you stopped without finishing."),
       },
     },
     async ({ memberName, taskId, status, completion, abandonReason }) => {
       try {
         const r = hub.updateTaskStatus(await cwd(), { memberName, agent: agentLabel(), taskId, status, completion, abandonReason });
-        return json(r, guide.afterUpdateStatus(r, r.uncommittedFileWarnings));
+        return json(r, guide.afterUpdateStatus(r, r.uncommittedFileWarnings, r.contractWarnings));
       } catch (err) {
         return errorResult(err);
       }
@@ -310,7 +331,7 @@ export function buildMcpServer(): McpServer {
     async ({ taskId }) => {
       try {
         const r = hub.getDiffForTask(await cwd(), taskId);
-        return json(r, guide.afterGetDiff(taskId, r.files.length, r.baseCommit !== null));
+        return json(r, guide.afterGetDiff(taskId, r.files.length, r.baseCommit !== null, r.contractWarnings));
       } catch (err) {
         return errorResult(err);
       }
@@ -393,6 +414,49 @@ export function buildMcpServer(): McpServer {
   );
 
   server.registerTool(
+    "explain_line",
+    {
+      title: "Explain why code looks the way it does",
+      description:
+        "Intent blame: for a line (or, without `line`, every line of a file grouped by commit), returns the commit behind it and the teamhub task that produced it, with that task's recorded decisions and reasons. Links via the commit's Teamhub-Task trailer (match \"exact\"), else by author, files and dates (match \"heuristic\"), else reports no record. No prerequisites. The right call before changing code that looks odd or deliberate, so a teammate's considered choice isn't undone by accident.",
+      inputSchema: {
+        filePath: z.string().describe("Repo-relative path."),
+        line: z.number().int().positive().optional().describe("1-based line number. Omit for the whole file."),
+        includeAbandoned: z.boolean().optional().describe("Also match abandoned tasks (default false)."),
+      },
+    },
+    async ({ filePath, line, includeAbandoned }) => {
+      try {
+        const r = hub.explainLine(await cwd(), { filePath, line, includeAbandoned });
+        return json(r, guide.afterExplainLine(r));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "search_decisions",
+    {
+      title: "Search past decisions and file notes",
+      description:
+        "Searches what teammates already decided and why: every completion decision (decision, why, alternativesConsidered) and every file note (summary, reasoning). Case-insensitive; every word in the query must appear. No prerequisites. The right call before settling a design question, picking a library, or changing odd-looking code, because the answer may already be recorded with its reasons. Results are ranked by match strength, then newest; notes carry anchorStatus so you can tell whether the file changed since.",
+      inputSchema: {
+        query: z.string().describe("Words to search for, e.g. 'retry backoff' or 'jwt cookie'."),
+        limit: z.number().optional().describe("Max results (default 20)."),
+      },
+    },
+    async ({ query, limit }) => {
+      try {
+        const r = hub.searchDecisions(await cwd(), { query, limit });
+        return json(r, guide.afterSearchDecisions(r.results.length, query));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "get_handoff_brief",
     {
       title: "Get a full handoff brief",
@@ -452,7 +516,7 @@ function registerPrompts(
         return text(
           [
             `You are working in ${repo.remoteUrl ?? repo.localPath}, a repo shared with teammates who each use their own AI coding agent.`,
-            `Their agents cannot see this session, and this session cannot see theirs. The .hub/ directory in this repo is the only thing that carries context between you.`,
+            `Their agents cannot see this session, and this session cannot see theirs. The repo's hub branch (managed by teamhub, never your code branch) is the only thing that carries context between you.`,
             "",
             intent ? `The user wants to work on: ${intent}` : `The user has not said what they want yet.`,
             "",

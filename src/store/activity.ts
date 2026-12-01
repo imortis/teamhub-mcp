@@ -1,16 +1,19 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ActivityEvent } from "../types.js";
 import { activityDir } from "./paths.js";
+import { readJsonDir } from "./read.js";
 
+function normalize(e: any): ActivityEvent | null {
+  if (typeof e.createdAt !== "number") return null;
+  if (e.agent === undefined) e.agent = null;
+  if (!Array.isArray(e.files)) e.files = [];
+  return e as ActivityEvent;
+}
+
+/** The newest `limit` events. Filenames start with the timestamp, so only those files are parsed. */
 export function listActivity(repoRoot: string, limit = 25): ActivityEvent[] {
-  const dir = activityDir(repoRoot);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
-    .map((f) => { const e = JSON.parse(readFileSync(join(dir, f), "utf8")); if (e.agent === undefined) e.agent = null; return e as ActivityEvent; })
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, limit);
+  return readJsonDir(activityDir(repoRoot), normalize, limit).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export function writeActivity(repoRoot: string, event: ActivityEvent): string {

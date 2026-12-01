@@ -57,6 +57,12 @@ export function run(command, args, opts) {
  */
 export function runHubServer(args, opts = {}) {
   const baseOpts = { encoding: "utf8", timeout: 15000, ...opts };
+  // HUB_SERVER_BIN: an explicit path to the server's entry script (a plugin
+  // install, a dev checkout, the test suite). Run with this same Node and
+  // no shell, so nothing is re-parsed by cmd.exe.
+  if (process.env.HUB_SERVER_BIN) {
+    return execFileSync(process.execPath, [process.env.HUB_SERVER_BIN, ...args], baseOpts);
+  }
   // stdio: pipe on all three streams for the fast-path attempt - on
   // Windows, cmd.exe otherwise prints "'hub-server' is not recognized..."
   // straight to our stderr even though we catch the exception cleanly,
@@ -64,10 +70,13 @@ export function runHubServer(args, opts = {}) {
   // anyone without a persistent install (the fallback below always
   // succeeds regardless).
   try {
-    return run("hub-server", args, { ...baseOpts, stdio: ["ignore", "pipe", "pipe"] });
+    // `teamhub` only exists in 2.1+ installs. The old `hub-server` name is
+    // deliberately not tried: a stale global 1.x install would answer it and
+    // run the old code path, which merged into the user's code branch.
+    return run("teamhub", args, { ...baseOpts, stdio: ["ignore", "pipe", "pipe"] });
   } catch {
     // ENOENT (POSIX) / "not recognized" (Windows) - not installed
     // globally. Fall back to npx.
-    return run("npx", ["-y", "teamhub-mcp", ...args], baseOpts);
+    return run("npx", ["-y", "teamhub-mcp@2", ...args], baseOpts);
   }
 }
