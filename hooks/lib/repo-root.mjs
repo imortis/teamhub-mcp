@@ -1,4 +1,4 @@
-// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
+// teamhub-hook-version: 2.4.0 (teamhub doctor compares this with the installed package)
 // Walk up from a directory to the git repo root (the folder containing
 // .git). The session marker written by the MCP server is keyed by a hash of
 // the repo root as git reports it, so a hook that hashes a SUBDIRECTORY

@@ -1,4 +1,4 @@
-// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
+// teamhub-hook-version: 2.4.0 (teamhub doctor compares this with the installed package)
 // Cross-platform-safe way to invoke the hub-server CLI from a hook script.
 //
 // Tries the bare `hub-server` command first (fast - works if it's on PATH

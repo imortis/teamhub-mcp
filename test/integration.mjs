@@ -2006,6 +2006,10 @@ if (process.env.TEAMHUB_TEST_ONLY !== "wave1") {
   const { testWave1 } = await import("./wave1.mjs");
   await testWave1({ check, git, makeRepo, cloneAs, cleanup, cli, commitFile, patchTask, goOffline, goOnline, pkgRoot, runHook });
 }
+{
+  const { testWave2 } = await import("./wave2.mjs");
+  await testWave2({ check, git, makeRepo, cloneAs, cleanup, cli, commitFile, patchTask, goOffline, goOnline, pkgRoot, runHook });
+}
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {

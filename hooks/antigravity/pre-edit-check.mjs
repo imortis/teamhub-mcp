@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// teamhub-hook-version: 2.3.0 (teamhub doctor compares this with the installed package)
+// teamhub-hook-version: 2.4.0 (teamhub doctor compares this with the installed package)
 // Google Antigravity PreToolUse hook - fires before a file-editing tool
 // runs. Pure Node, no bash dependency.
 //
